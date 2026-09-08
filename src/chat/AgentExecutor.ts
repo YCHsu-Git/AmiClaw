@@ -1,11 +1,12 @@
 import * as vscode from 'vscode';
 import { DEFAULT_COMPACTABLE_TOOLS } from '../context/MicroCompactor';
-import { estimateTokensRough } from '../context/TokenBudgetManager';
+import { estimateTokensRough, messageTokenText } from '../context/TokenBudgetManager';
 import { formatCompactSummary } from '../context/HistoryCompactor';
 import { buildWorkspaceDigest, getCurrentContextDepth, fmtSize } from '../context/WorkspaceDigest';
 import { buildAgentSystemPrompt, buildShadowSupervisorPrompt } from '../context/SystemPromptBuilder';
 import { AgentCarryover } from './AgentCarryover';
 import { isRefusalResponse, isChoiceConfirmation } from './RefusalDetector';
+import { TaskQueue, QueuedTask } from './TaskQueue';
 import { TaskStore } from './TaskStore';
 import { HeartbeatService } from '../services/HeartbeatService';
 import {
@@ -80,6 +81,8 @@ export interface AgentExecutorServices {
     messages: AgentExecutorChatMessage[],
     tools: unknown[]
   ) => Promise<AgentExecutorChatMessage>;
+  /** 對 openai:: 相容端點預先探測/載入模型；用於在啟動階段就能改用其他候選模型，而非等到中途才失敗。 */
+  preloadOpenAiCompatModel: (baseUrl: string, model: string) => Promise<{ ok: boolean; reason?: string }>;
   ollamaGetContextLength: (url: string, model: string) => Promise<number>;
   ollamaGenerate: (url: string, model: string, prompt: string) => Promise<{ response: string; thinking?: string }>;
   estimateTokens: (text: string) => number;
@@ -106,6 +109,9 @@ export class AgentExecutor {
   private _modelContextLength = 0;   // 從 Ollama /api/show 取得的實際 context window（0 = 未知）
   private _agentRunning = false;
   private _agentCancel = false;
+  private _agentQueue = new TaskQueue();
+  private _agentQueueProcessing = false;
+  private _agentProgress = 0;
   private _autoRunning = false;
   private _autoCancel = false;
   private _autoMaxIterations = 50;
@@ -152,11 +158,90 @@ export class AgentExecutor {
 
   public cancelAgent(): void {
     this._agentCancel = true;
+    this._agentQueue.clear();
     this._abortController.abort();
+  }
+
+  private _queueAgentTask(task: {
+    kind: 'agent' | 'coordinator';
+    prompt: string;
+    modelOverride?: string;
+    recordToShortTerm?: boolean;
+    waTriggered?: boolean;
+    shadowModelOverride?: string;
+  }): boolean {
+    if (!this._agentRunning) return false;
+
+    this._agentQueue.enqueue(task.prompt, task.modelOverride, {
+      kind: task.kind,
+      recordToShortTerm: task.recordToShortTerm,
+      waTriggered: task.waTriggered,
+      shadowModelOverride: task.shadowModelOverride,
+    });
+
+    const queueDepth = this._agentQueue.length;
+    const label = task.kind === 'coordinator' ? '協調器' : 'Agent';
+    this._callbacks.postToWebview({
+      type: 'error',
+      text: `${label} 已在執行中，任務已排入序列佇列，請等待完成後自動繼續。`,
+    });
+    this._setExpectedProgress(this._queueStatusText(queueDepth), 5);
+    return true;
+  }
+
+  private async _processQueuedAgentTasks(): Promise<void> {
+    if (this._agentRunning || this._agentQueueProcessing) return;
+    this._agentQueueProcessing = true;
+    try {
+      while (this._agentQueue.length > 0) {
+        const next = this._agentQueue.dequeue();
+        if (!next) break;
+
+        const task = next as QueuedTask & {
+          kind?: 'agent' | 'coordinator';
+          recordToShortTerm?: boolean;
+          waTriggered?: boolean;
+          shadowModelOverride?: string;
+        };
+
+        if (task.kind === 'coordinator') {
+          await this.handleCoordinator(task.prompt, task.modelOverride, task.waTriggered);
+        } else {
+          await this.handleAgent(
+            task.prompt,
+            task.modelOverride,
+            task.recordToShortTerm,
+            task.waTriggered,
+            task.shadowModelOverride,
+          );
+        }
+
+        if (this._agentCancel) break;
+      }
+    } finally {
+      this._agentQueueProcessing = false;
+    }
   }
 
   public cancelAuto(): void {
     this._autoCancel = true;
+  }
+
+  private _setExpectedProgress(text: string, percent: number): void {
+    const pct = Math.max(0, Math.min(100, Math.round(percent)));
+    this._agentProgress = pct;
+    this._callbacks.postToWebview({ type: 'agentProgress', text, percent: pct });
+  }
+
+  private _queueStatusText(queueDepth: number): string {
+    if (queueDepth <= 0) return '前一個任務完成後自動執行';
+    return `佇列第 ${queueDepth} 個：前一個任務完成後自動執行`;
+  }
+
+  private _estimateAgentProgress(step: number, queueDepth: number): number {
+    const queueBonus = queueDepth > 0 ? Math.min(20, queueDepth * 8) : 0;
+    const base = 12 + Math.min(68, (step + 1) * 7);
+    return Math.min(95, base + queueBonus);
   }
 
   // ── Coordinator + Worker 架構（claude-code 模式） ────────────────────────
@@ -166,15 +251,17 @@ export class AgentExecutor {
    * 負責規劃和拆解任務。每次呼叫 spawn_worker 時，在隔離 context 內啟動一個
    * 擁有完整工具集的 Worker agent 並等待其完成，再把結果回傳給 Coordinator。
    */
-  public async handleCoordinator(userPrompt: string, modelOverride?: string): Promise<void> {
-    if (this._agentRunning) {
-      this._callbacks.postToWebview({ type: 'error', text: 'Agent 已在執行中，請等候完成' });
+  public async handleCoordinator(userPrompt: string, modelOverride?: string, waTriggered = false): Promise<void> {
+    if (this._queueAgentTask({ kind: 'coordinator', prompt: userPrompt, modelOverride, waTriggered })) {
       return;
     }
     this._agentRunning = true;
     this._agentCancel = false;
+    this._agentProgress = 0;
+    this._callbacks.setWaAgentMode(waTriggered);
     this._abortController = new AbortController();
     this._callbacks.postToWebview({ type: 'agentStatus', running: true });
+    this._setExpectedProgress('協調器開始分析…', 5);
 
     const cfg = vscode.workspace.getConfiguration('amiAiClaw');
     const urls = this._services.getOllamaUrls(cfg);
@@ -223,8 +310,8 @@ export class AgentExecutor {
               task:    { type: 'string', description: 'Clear description of the specific subtask for the worker' },
               context: { type: 'string', description: 'Optional background context or constraints for the worker' },
               task_id: { type: 'string', description: 'Optional: ID of a task created with create_task (transitions it created→claimed)' },
-              task_id: { type: 'string', description: 'Optional: ID of a task created with create_task (transitions it created→claimed)' },
               role:    { type: 'string', enum: ['explorer','implementer'], description: 'Optional: explorer = read-only tools (analyse/inspect); implementer = full tool access (default)' },
+            },
             required: ['task'],
           },
         },
@@ -270,6 +357,7 @@ export class AgentExecutor {
 
     try {
       for (let step = 0; step < MAX_STEPS && !this._agentCancel; step++) {
+        this._setExpectedProgress(`協調器執行中 (${step + 1}/${MAX_STEPS})…`, this._estimateAgentProgress(step, this._agentQueue.length));
         this._callbacks.postToWebview({ type: 'streamStart', thinking: true });
 
         let response: AgentExecutorChatMessage;
@@ -311,6 +399,9 @@ export class AgentExecutor {
             this._callbacks.postToWebview({ type: 'agentStep', icon: '✅', title: `協調完成：${summary.slice(0, 80)}`, fullPath: '' });
             this._callbacks.postToWebview({ type: 'taskUpdate', tasks: taskStore.getAll() });
             coordinatorMessages.push({ role: 'tool', content: 'done', tool_call_id: toolCall.id ?? fn.name });
+            if (waTriggered && summary) {
+              this._callbacks.notifyWaOwner?.(AgentExecutor._condenseForWa(summary));
+            }
             allDone = true;
             break;
           }
@@ -355,6 +446,9 @@ export class AgentExecutor {
             const preview = result.text.length > 300 ? result.text.slice(0, 300) + '…' : result.text;
             this._callbacks.postToWebview({ type: 'agentStepDone', result: preview, isError: result.status !== 'completed' });
             coordinatorMessages.push({ role: 'tool', content: result.text, tool_call_id: toolCall.id ?? fn.name });
+            if (waTriggered) {
+              this._callbacks.notifyWaOwner?.(AgentExecutor._condenseForWa(`[Worker #${workerCount}] ${result.text}`, 800));
+            }
           }
         }
 
@@ -365,7 +459,10 @@ export class AgentExecutor {
     } finally {
       this._agentRunning = false;
       this._agentCancel = false;
+      this._setExpectedProgress(this._agentQueue.length > 0 ? this._queueStatusText(this._agentQueue.length) : '任務完成', this._agentQueue.length > 0 ? 90 : 100);
+      this._callbacks.setWaAgentMode(false);
       this._callbacks.postToWebview({ type: 'agentStatus', running: false });
+      void this._processQueuedAgentTasks();
     }
   }
 
@@ -378,15 +475,14 @@ export class AgentExecutor {
     workerIdx: number,
     role: 'explorer' | 'implementer' = 'implementer',
   ): Promise<{ text: string; status: 'completed' | 'failed' | 'blocked' | 'error' }> {
-    const { LLM_TOOLS, READONLY_TOOLS, REPORT_RESULT_TOOL, searchExtraTools } = await import('../tools/ToolRegistry');
+    const { LLM_TOOLS, READONLY_TOOLS, REPORT_RESULT_TOOL, SEARCH_TOOLS_TOOL, searchExtraTools } = await import('../tools/ToolRegistry');
     const { loadWorkflow, listWorkflows, buildWorkflowCoordinatorPrompt,
             createRun, loadRun, listRuns, saveRunStep, finalizeRun, cancelRun } = await import('../services/WorkflowEngine');
 
-    const workerSystemPrompt = [
     const projectRules = this._callbacks.getProjectRules?.() ?? '';
     const roleLabel = role === 'explorer' ? 'Explorer（唯讀）' : 'Implementer（可寫入執行）';
     const workerSystemPrompt = [
-      你是 Worker Agent #（角色：）。,
+      `你是 Worker Agent #${workerIdx}（角色：${roleLabel}）。`,
       role === 'explorer'
         ? '你只有唯讀工具集（read/search/inspect），不能寫入、執行或 commit。'
         : '你有 CORE 工具集；如需其他工具，呼叫 search_tools(query) 找到後即可使用。',
@@ -395,8 +491,7 @@ export class AgentExecutor {
       '1. 直接用工具完成任務，勿過多解說',
       '2. 完成後呼叫 report_result(status, summary, files_changed?)，summary 限 500 字',
       '3. 協調員只看 report_result 的摘要，不看工具輸出詳情',
-      工作區：,
-      ...(projectRules ? [\n## Project Rules\n] : []),
+      ...(projectRules ? [`## Project Rules\n${projectRules.trim()}`] : []),
     ].join('\n');
 
     const workerMessages: AgentExecutorChatMessage[] = [
@@ -639,16 +734,24 @@ export class AgentExecutor {
     waTriggered = false,
     shadowModelOverride?: string,
   ): Promise<void> {
-    if (this._agentRunning) {
-      vscode.window.showInformationMessage('Agent 已在執行中');
+    if (this._queueAgentTask({
+      kind: 'agent',
+      prompt: userPrompt,
+      modelOverride,
+      recordToShortTerm,
+      waTriggered,
+      shadowModelOverride,
+    })) {
       return;
     }
 
     this._agentRunning = true;
     this._agentCancel = false;
+    this._agentProgress = 0;
     this._abortController = new AbortController(); // 每次 Agent 執行取得新的 AbortController
     this._callbacks.setWaAgentMode(waTriggered);
     this._callbacks.postToWebview({ type: 'agentStatus', running: true });
+    this._setExpectedProgress('Agent 開始執行…', 5);
     const agentStart = Date.now();
     HeartbeatService.getInstance().setAgentInfo({
       running: true, step: 0, model: '', shadowRunning: false,
@@ -660,10 +763,10 @@ export class AgentExecutor {
     const rawModel = modelOverride || cfg.get<string>('model') || 'llama3';
     this._callbacks.log(`handleAgent: rawModel="${rawModel}"`);
     const normalizedModel = rawModel.startsWith('copilot/') ? `copilot::${rawModel.slice('copilot/'.length)}` : rawModel;
-    const { url: baseUrl, model } = normalizedModel.startsWith('copilot::')
+    let { url: baseUrl, model } = normalizedModel.startsWith('copilot::')
       ? { url: urls[0], model: normalizedModel }
       : this._services.decodeOllamaModel(normalizedModel, urls);
-    const isOpenAICompat = model.startsWith('openai::');
+    let isOpenAICompat = model.startsWith('openai::');
 
     // 影子督促人格模型（未指定時沿用主人格）
     let shadowModel = model, shadowBaseUrl = baseUrl, shadowIsOpenAICompat = isOpenAICompat;
@@ -684,6 +787,35 @@ export class AgentExecutor {
       this._agentRunning = false;
       this._callbacks.postToWebview({ type: 'agentStatus', running: false });
       return;
+    }
+
+    // 主要模型是 openai:: 相容端點時，先探測/載入一次；失敗才嘗試 amiAiClaw.models 中的其他候選（可能是不同主機的 Ollama 模型）
+    if (isOpenAICompat) {
+      const preflight = await this._services.preloadOpenAiCompatModel(baseUrl, model.slice('openai::'.length));
+      if (!preflight.ok) {
+        this._callbacks.log(`handleAgent: 主要模型 preflight 失敗 (${baseUrl}): ${preflight.reason}`);
+        const candidates = (cfg.get<string[]>('models') ?? []).filter((m) => m && m !== rawModel && m !== normalizedModel);
+        let switched = false;
+        for (const candidate of candidates) {
+          const candNorm = candidate.startsWith('copilot/') ? `copilot::${candidate.slice('copilot/'.length)}` : candidate;
+          const resolved = candNorm.startsWith('copilot::') ? { url: urls[0], model: candNorm } : this._services.decodeOllamaModel(candNorm, urls);
+          if (resolved.model.startsWith('openai::')) {
+            const r = await this._services.preloadOpenAiCompatModel(resolved.url, resolved.model.slice('openai::'.length));
+            if (!r.ok) { this._callbacks.log(`handleAgent: 候選 ${candidate} 也失敗: ${r.reason}`); continue; }
+          }
+          baseUrl = resolved.url; model = resolved.model; isOpenAICompat = model.startsWith('openai::');
+          switched = true;
+          this._callbacks.log(`handleAgent: 已切換候選模型 model="${model}" url="${baseUrl}"`);
+          this._callbacks.postToWebview({ type: 'agentStepProgress', text: `⚠️ 主要模型無法使用，改用 ${model.replace(/^openai::/, '')} 繼續…` });
+          break;
+        }
+        if (!switched) {
+          this._callbacks.postToWebview({ type: 'error', text: `Agent 錯誤：主要模型無法使用（${preflight.reason}），amiAiClaw.models 中沒有其他可用候選` });
+          this._agentRunning = false;
+          this._callbacks.postToWebview({ type: 'agentStatus', running: false });
+          return;
+        }
+      }
     }
 
     this._callbacks.log(`handleAgent: decoded model="${model}" url="${baseUrl}"`);
@@ -794,6 +926,7 @@ export class AgentExecutor {
         this._shadowJustInjected = false;
       let _jsonToolErrRetries = 0; // retry counter for malformed tool-call JSON from Ollama
       for (let step = 0; step < 1000000000 && !this._agentCancel; step++) {
+        this._setExpectedProgress(`Agent 執行中 (${step + 1} 輪)…`, this._estimateAgentProgress(step, this._agentQueue.length));
         let response: AgentExecutorChatMessage | undefined;
         const isOllama = !model.startsWith('copilot::') && !isOpenAICompat;
         this._callbacks.log(`[Agent step=${step}] model="${model}" isOpenAI=${isOpenAICompat} isOllama=${isOllama} msgs=${this._agentMessages.length}`);
@@ -913,14 +1046,14 @@ export class AgentExecutor {
         if (_thinkTimerId) { clearInterval(_thinkTimerId); _thinkTimerId = undefined; }
 
         if (!response) {
-          if (isOllama) {
+          if (isOllama || isOpenAICompat) {
             this._callbacks.postToWebview({ type: 'streamAbort' });
           }
           break;
         }
 
         if (response.tool_calls && response.tool_calls.length > 0) {
-          if (isOllama) {
+          if (isOllama || isOpenAICompat) {
             this._callbacks.postToWebview({ type: 'streamAbort' });
           }
           this._agentMessages.push({ role: 'assistant', content: response.content ?? null, tool_calls: response.tool_calls });
@@ -1225,6 +1358,7 @@ export class AgentExecutor {
       }
       this._agentRunning = false;
       this._agentCancel = false;
+      this._setExpectedProgress(this._agentQueue.length > 0 ? this._queueStatusText(this._agentQueue.length) : '任務完成', this._agentQueue.length > 0 ? 90 : 100);
       this._callbacks.setWaAgentMode(false);
       // Auto-send concise result back to WA without relying on model to call whatsapp_send
       if (waTriggered && _waLastFinalText) {
@@ -1232,6 +1366,10 @@ export class AgentExecutor {
       }
       this._callbacks.postToWebview({ type: 'agentStatus', running: false });
       HeartbeatService.getInstance().setAgentInfo({ running: false, shadowRunning: false, lastActivity: '已完成' });
+      // Bug A fix：非 coordinator 路徑也要取出佇列任務（此前只有 coordinator finally 有呼叫，
+      // 導致 handleAgent 路徑结束时佇列永遠不被處理）。cancelAgent() 已 clear queue，
+      // 故取消時 _processQueuedAgentTasks 的 while loop 自然不執行、不會無限重試。
+      void this._processQueuedAgentTasks().catch((e) => this._callbacks.log('[AgentExecutor] _processQueuedAgentTasks 失敗: ' + (e instanceof Error ? e.message : String(e))));
     }
   }
 
@@ -1526,7 +1664,7 @@ export class AgentExecutor {
     const cfg = vscode.workspace.getConfiguration('amiAiClaw');
     const cfgThreshold = cfg.get<number>('autoSummarizeThreshold', 8000);
     const threshold = this._modelContextLength > 0 ? this._modelContextLength : cfgThreshold;
-    const tokens = Math.ceil(this._services.estimateTokens(this._agentMessages.map(m => m.content ?? '').join('')));
+    const tokens = Math.ceil(this._services.estimateTokens(this._agentMessages.map(m => messageTokenText(m)).join('')));
     const pct = Math.round(tokens / threshold * 100);
     this._callbacks.postToWebview({ type: 'contextPercent', tokens, pct, threshold });
   }
@@ -1596,7 +1734,7 @@ export class AgentExecutor {
 
     const systemMessage = this._agentMessages[0];
     const remainingMessages = this._agentMessages.slice(1);
-    const totalTokens = this._services.estimateTokens((systemMessage?.content ?? '') + remainingMessages.map((message) => message.content ?? '').join(''));
+    const totalTokens = this._services.estimateTokens((systemMessage ? messageTokenText(systemMessage) : '') + remainingMessages.map((message) => messageTokenText(message)).join(''));
 
     if (totalTokens < threshold) { return; }
 
@@ -1609,7 +1747,7 @@ export class AgentExecutor {
     // ① Microcompact（零 LLM）
     const freed = this._microcompact(5);
     if (freed > 0) {
-      const newTokens = this._services.estimateTokens((systemMessage?.content ?? '') + this._agentMessages.slice(1).map(m => m.content ?? '').join(''));
+      const newTokens = this._services.estimateTokens((systemMessage ? messageTokenText(systemMessage) : '') + this._agentMessages.slice(1).map(m => messageTokenText(m)).join(''));
       stages.push('microcompact');
       postCompact('microcompact', { freed, tokensNow: newTokens });
       if (newTokens < threshold) {
@@ -1644,7 +1782,7 @@ export class AgentExecutor {
         }
       }
       if (l23Saved > 0) {
-        const nowTokens = this._services.estimateTokens((systemMessage?.content ?? '') + this._agentMessages.slice(1).map(m => m.content ?? '').join(''));
+        const nowTokens = this._services.estimateTokens((systemMessage ? messageTokenText(systemMessage) : '') + this._agentMessages.slice(1).map(m => messageTokenText(m)).join(''));
         stages.push('l2l3');
         postCompact('l2l3', { freed: l23Saved, tokensNow: nowTokens });
         if (nowTokens < threshold) {
@@ -1656,14 +1794,14 @@ export class AgentExecutor {
 
     const dropFallback = (messages: AgentExecutorChatMessage[]) => {
       let trimmed = messages;
-      while (trimmed.length > 2 && this._services.estimateTokens((systemMessage?.content ?? '') + trimmed.map((message) => message.content ?? '').join('')) >= threshold) {
+      while (trimmed.length > 2 && this._services.estimateTokens((systemMessage ? messageTokenText(systemMessage) : '') + trimmed.map((message) => messageTokenText(message)).join('')) >= threshold) {
         let dropCount = 1;
         while (dropCount < trimmed.length && trimmed[dropCount].role === 'tool') { dropCount++; }
         trimmed = trimmed.slice(dropCount);
         while (trimmed.length > 0 && trimmed[0].role === 'tool') { trimmed = trimmed.slice(1); }
       }
       // If still over threshold with ≤2 messages, truncate large tool results
-      if (this._services.estimateTokens((systemMessage?.content ?? '') + trimmed.map(m => m.content ?? '').join('')) >= threshold) {
+      if (this._services.estimateTokens((systemMessage ? messageTokenText(systemMessage) : '') + trimmed.map(m => messageTokenText(m)).join('')) >= threshold) {
         for (const msg of trimmed) {
           if (msg.role === 'tool' && (msg.content?.length ?? 0) > 4000) {
             msg.content = msg.content!.slice(0, 4000) + '\n…（截斷）';
@@ -1679,7 +1817,7 @@ export class AgentExecutor {
     };
 
     if (!enabled) { dropFallback(remainingMessages);
-      postCompact('done', { tokensAfter: this._services.estimateTokens(this._agentMessages.map(m => m.content ?? '').join('')), stages: ['drop'], messagesBefore: remainingMessages.length, messagesAfter: this._agentMessages.length - 1 });
+      postCompact('done', { tokensAfter: this._services.estimateTokens(this._agentMessages.map(m => messageTokenText(m)).join('')), stages: ['drop'], messagesBefore: remainingMessages.length, messagesAfter: this._agentMessages.length - 1 });
       return;
     }
 
@@ -1702,7 +1840,7 @@ export class AgentExecutor {
         }
       }
       const afterTokens = this._services.estimateTokens(
-        (systemMessage?.content ?? '') + this._agentMessages.slice(1).map(m => m.content ?? '').join('')
+        (systemMessage ? messageTokenText(systemMessage) : '') + this._agentMessages.slice(1).map(m => messageTokenText(m)).join('')
       );
       if (afterTokens >= threshold) { dropFallback(this._agentMessages.slice(1)); }
       return;
@@ -1763,7 +1901,7 @@ export class AgentExecutor {
 
     if (!summary) {
       dropFallback(remainingMessages);
-      postCompact('done', { tokensAfter: this._services.estimateTokens(this._agentMessages.map(m => m.content ?? '').join('')), stages: [...stages, 'drop'], messagesBefore: remainingMessages.length, messagesAfter: this._agentMessages.length - 1, error: true });
+      postCompact('done', { tokensAfter: this._services.estimateTokens(this._agentMessages.map(m => messageTokenText(m)).join('')), stages: [...stages, 'drop'], messagesBefore: remainingMessages.length, messagesAfter: this._agentMessages.length - 1, error: true });
       return;
     }
 
@@ -1786,7 +1924,7 @@ export class AgentExecutor {
       ..._rebase,
     ];
     this._agentMessagesBySession[this._callbacks.getActiveSessionId()] = this._agentMessages;
-    const newTokens = this._services.estimateTokens(this._agentMessages.map(m => m.content ?? '').join(''));
+    const newTokens = this._services.estimateTokens(this._agentMessages.map(m => messageTokenText(m)).join(''));
     postCompact('done', {
       tokensAfter: newTokens,
       stages: [...stages, 'llm'],

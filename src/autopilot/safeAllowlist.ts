@@ -31,6 +31,8 @@ export const AUTOPILOT_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'rovo_ask',
   // 比對 / 差異
   'diff_files',
+  // 使用量統計唯讀查詢
+  'usage_analysis',
   // 抓 URL 文字（不執行）
   'fetch_url',
 ]);

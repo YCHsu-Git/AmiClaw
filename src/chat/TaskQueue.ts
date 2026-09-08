@@ -6,18 +6,28 @@ export interface QueuedTask {
   prompt: string;
   modelOverride?: string;
   addedAt: number;
+  kind?: 'agent' | 'coordinator';
+  recordToShortTerm?: boolean;
+  waTriggered?: boolean;
+  shadowModelOverride?: string;
+  meta?: Record<string, unknown>;
 }
 
 export class TaskQueue {
   private _items: QueuedTask[] = [];
   private _seq = 0;
 
-  enqueue(prompt: string, modelOverride?: string): QueuedTask {
+  enqueue(
+    prompt: string,
+    modelOverride?: string,
+    extra: Partial<Omit<QueuedTask, 'id' | 'prompt' | 'modelOverride' | 'addedAt'>> = {},
+  ): QueuedTask {
     const task: QueuedTask = {
       id: `q-${++this._seq}`,
       prompt: prompt.trim(),
       modelOverride: modelOverride?.trim() || undefined,
       addedAt: Date.now(),
+      ...extra,
     };
     this._items.push(task);
     return task;

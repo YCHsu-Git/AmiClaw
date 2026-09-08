@@ -4,12 +4,79 @@
 
 import * as http from 'http';
 import * as https from 'https';
+import * as cp from 'child_process';
 import * as vscode from 'vscode';
 import type { ChatMessage } from '../types/chat-types';
 
 // Module-level logger injected by OllamaChatPanel on startup.
 let _log: (msg: string) => void = () => { /* no-op until panel injects logger */ };
 export function setOpenAICompatLogger(fn: (msg: string) => void): void { _log = fn; }
+
+// LM Studio replies with "No models loaded...use the 'lms load' command" when JIT loading is off.
+// The server is usually remote (e.g. baseUrl points at another machine), so a local `lms` CLI can't reach it —
+// use LM Studio's own v1 REST API (POST /api/v1/models/load) first, and only fall back to the local CLI.
+const NO_MODEL_LOADED_RE = /no models? (are )?loaded|please load a model|model.*not.*loaded/i;
+
+function httpLoadModel(baseUrl: string, model: string): Promise<{ ok: boolean; reason?: string }> {
+  return new Promise((resolve) => {
+    try {
+      const url = new URL('/api/v1/models/load', baseUrl);
+      const protocol = url.protocol === 'https:' ? https : http;
+      const body = JSON.stringify({ model });
+      const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body).toString() };
+      const _oaiKey = vscode.workspace.getConfiguration('amiAiClaw').get<string>('openaiCompatApiKey', '');
+      if (_oaiKey) { headers['Authorization'] = 'Bearer ' + _oaiKey; }
+      const req = protocol.request({ hostname: url.hostname, port: url.port ? parseInt(url.port, 10) : (url.protocol === 'https:' ? 443 : 80), path: url.pathname, method: 'POST', headers }, (res) => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (d: string) => { data += d; });
+        res.on('end', () => {
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) { resolve({ ok: true }); return; }
+          let reason = `HTTP ${res.statusCode}`;
+          try { const j = JSON.parse(data); reason = j.error?.message ?? j.message ?? reason; } catch { /* ignore */ }
+          resolve({ ok: false, reason });
+        });
+      });
+      req.on('error', (e: Error) => resolve({ ok: false, reason: e.message }));
+      req.setTimeout(120000, () => req.destroy(new Error('模型載入逾時 (120s)')));
+      req.write(body); req.end();
+    } catch (e) { resolve({ ok: false, reason: e instanceof Error ? e.message : String(e) }); }
+  });
+}
+
+// Exported so callers (e.g. AgentExecutor) can pre-flight check a model before starting a session,
+// instead of only discovering "no model loaded" mid-stream.
+export function preloadOpenAiCompatModel(baseUrl: string, model: string): Promise<{ ok: boolean; reason?: string }> {
+  return selfHealLoadModel(baseUrl, model);
+}
+
+function selfHealLoadModel(baseUrl: string, model: string): Promise<{ ok: boolean; reason?: string }> {
+  return new Promise((resolve) => {
+    _log(`[openaiCompat] 偵測到模型未載入，嘗試 POST ${baseUrl}/api/v1/models/load model=${model}`);
+    httpLoadModel(baseUrl, model).then((r) => {
+      if (r.ok) { _log(`[openaiCompat] /api/v1/models/load 成功`); resolve(r); return; }
+      // Bug B fix：只有錯誤符合 NO_MODEL_LOADED_RE（模型確實未載入）才需要 fallback 到本機 lms CLI。
+      // 404/405/路由不存在等情況代表此端點根本不支援 LM Studio 的 /api/v1/models/load，
+      // 並非模型不可用 → 跳過 preflight（回 ok:true），避免 AgentExecutor 誤判「模型不可用」而中止整個 agent。
+      if (!NO_MODEL_LOADED_RE.test(r.reason ?? '')) {
+        _log(`[openaiCompat] /api/v1/models/load 失敗但非「模型未載入」錯誤（${r.reason}）；視為端點不支援 load API，跳過 preflight`);
+        resolve({ ok: true });
+        return;
+      }
+      _log(`[openaiCompat] /api/v1/models/load 失敗: ${r.reason}，改嘗試本機 lms CLI`);
+      cp.execFile('lms', ['load', model, '--yes'], { timeout: 90000, windowsHide: true, shell: process.platform === 'win32' }, (err, stdout, stderr) => {
+        if (err) {
+          const reason = `REST: ${r.reason}; CLI: ${err.message}${stderr ? ' ' + stderr.trim().slice(0, 150) : ''}`;
+          _log(`[openaiCompat] lms load 也失敗: ${reason}`);
+          resolve({ ok: false, reason });
+          return;
+        }
+        _log(`[openaiCompat] lms load 完成: ${stdout.trim().slice(0, 200)}`);
+        resolve({ ok: true });
+      });
+    });
+  });
+}
 
 // ── OpenAI-compatible streaming ───────────────────────────────────────────────
 
@@ -38,6 +105,7 @@ export function openaiCompatChatCallStream(
       });
       const protocol = url.protocol === 'https:' ? https : http;
       let triedWithoutTools = false;
+      let triedSelfHeal = false;
 
       const sendRequest = (includeTools: boolean) => {
         const oaiTools = includeTools && tools.length > 0 ? tools : undefined;
@@ -97,6 +165,14 @@ export function openaiCompatChatCallStream(
               try { const j = JSON.parse(errBody); apiMessage = j.error?.message ?? apiMessage; } catch { /* ignore */ }
               const isAutoToolChoiceError = apiMessage.includes('"auto" tool choice requires') || apiMessage.includes('--enable-auto-tool-choice');
               if (includeTools && !triedWithoutTools && isAutoToolChoiceError) { triedWithoutTools = true; sendRequest(false); return; }
+              if (!triedSelfHeal && NO_MODEL_LOADED_RE.test(apiMessage)) {
+                triedSelfHeal = true;
+                selfHealLoadModel(baseUrl, model).then(({ ok, reason }) => {
+                  if (ok) { sendRequest(includeTools); return; }
+                  reject(new Error('OpenAI API 錯誤：' + apiMessage + '（自動執行 lms load 失敗：' + (reason ?? '未知原因') + '）'));
+                });
+                return;
+              }
               if (apiMessage.startsWith('HTTP ')) { reject(new Error('OpenAI API HTTP ' + res.statusCode + ': ' + errBody.slice(0, 200))); return; }
               reject(new Error('OpenAI API 錯誤：' + apiMessage));
             });
@@ -155,6 +231,14 @@ export function openaiCompatChatCallStream(
             if (_sseError) {
               const isCtxOverflow = /exceeds.*context|context.*size|context.*length/i.test(_sseError);
               if (includeTools && !triedWithoutTools && isCtxOverflow) { _log(`[openaiCompat] context overflow with tools, retrying without tools`); triedWithoutTools = true; sendRequest(false); return; }
+              if (!triedSelfHeal && NO_MODEL_LOADED_RE.test(_sseError)) {
+                triedSelfHeal = true;
+                selfHealLoadModel(baseUrl, model).then(({ ok, reason }) => {
+                  if (ok) { sendRequest(includeTools); return; }
+                  reject(new Error('OpenAI API 錯誤：' + _sseError + '（自動執行 lms load 失敗：' + (reason ?? '未知原因') + '）'));
+                });
+                return;
+              }
               reject(new Error('OpenAI API 錯誤：' + _sseError)); return;
             }
             if (onStats && completionTokens > 0) {
@@ -230,6 +314,30 @@ export function getCopilotMultiplierById(id: string): string {
   if (i.includes('mini')) return '0x';
   if (i.startsWith('gpt-4o') && !i.includes('mini')) return '0x';
   return '1x';
+}
+
+export interface CopilotModelInfo { id: string; name: string; multiplier: string }
+
+/**
+ * 自動偵測目前環境是否安裝／登入 GitHub Copilot 並回傳可用模型清單。
+ * Copilot 未安裝、未登入或無授權時 `vscode.lm.selectChatModels` 會拋錯或回傳空陣列，
+ * 兩種情況一律視為「不可用」並回傳 `[]`，呼叫端不需自行 try/catch。
+ */
+export async function discoverCopilotModels(): Promise<CopilotModelInfo[]> {
+  try {
+    const lms = await vscode.lm.selectChatModels({ vendor: 'copilot' });
+    const seen = new Set<string>();
+    const out: CopilotModelInfo[] = [];
+    for (const m of lms) {
+      if (seen.has(m.id)) { continue; }
+      seen.add(m.id);
+      const name = (m.name || m.family).replace(/\s+\d+x\b|\s+x\d+\b/gi, '').trim();
+      out.push({ id: m.id, name, multiplier: getCopilotMultiplier(m) });
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 export async function copilotStreamText(

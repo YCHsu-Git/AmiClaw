@@ -32,14 +32,17 @@ import {
 } from './providers/OllamaApiClient';
 import {
   openaiCompatChatCallStream, fetchOpenAiCompatModels,
-  getCopilotMultiplier, getCopilotMultiplierById, copilotStreamText, copilotChatCallWithCts,
-  setOpenAICompatLogger,
+  getCopilotMultiplierById, copilotStreamText, copilotChatCallWithCts,
+  setOpenAICompatLogger, preloadOpenAiCompatModel, discoverCopilotModels,
 } from './providers/OpenAICompatClient';
 import {
   filterSensitiveInfo, estimateTokens, clearModelCtxCache,
   getOllamaUrls, decodeOllamaModel, encodeOllamaModelId, ollamaDisplayLabel, parseExtractMemoriesJson,
 } from './providers/ProviderUtils';
 import type { ChatMessage, ThinkingLevel } from './types/chat-types';
+import { extractProviderResources, generateResourceFetchPrompt } from './artifacts/MarkdownProviderExtractor';
+import { ToDoIntegration } from './services/ToDoIntegration';
+import type { ToDoManager } from './services/ToDoManager';
 
 interface WebviewModelOption {
   id: string;
@@ -103,6 +106,8 @@ export class OllamaChatPanel {
   // ── 工作檔對話記錄模式 ────────────────────────────────────────────────────────
   private _todoModePrompt: string | undefined;   // 非 undefined 表示目前在 todo 模式
   private _todoAccumulator = '';                  // 累積 agentChunk / assistant 文字
+  private _todoIntegration: ToDoIntegration = new ToDoIntegration();  // 新 ToDo 系統集成
+  private _toDoManager?: ToDoManager;  // 由 extension.ts 注入
   private _persistDebounceMs = 500;
   private _maxMessagesPerSession = 500;
 
@@ -389,6 +394,13 @@ export class OllamaChatPanel {
 
 
     this._context = context;
+    
+    // ── 獲取注入的 ToDoManager（由 extension.ts 提供）
+    this._toDoManager = (OllamaChatPanel as any)._toDoManager;
+    if (this._toDoManager) {
+      OllamaChatPanel.log('已連接 ToDoManager 用於持久化任務管理');
+    }
+
     this._tools = new ToolExecutor({
       postToWebview: (msg) => this._postToWebview(msg as Record<string, unknown>),
       getExtensionContext: () => this._context,
@@ -416,6 +428,7 @@ export class OllamaChatPanel {
         role: m.role as 'user' | 'assistant' | 'tool',
         content: (m.content ?? '').slice(0, 800),
       })),
+      getSandboxManager: () => this._tools.getSandboxManager(),
     });
     // ── QueryEngine ────────────────────────────────────────────────────────────
     this._queryEngine = new QueryEngine(
@@ -446,9 +459,9 @@ export class OllamaChatPanel {
         ollamaGenerate,
         ollamaGenerateStream,
         openaiCompatChatCallStream: openaiCompatChatCallStream as QueryEngineServices['openaiCompatChatCallStream'],
-        getCopilotMultiplier,
         getCopilotMultiplierById,
         copilotStreamText,
+        discoverCopilotModels,
         estimateTokens,
         ollamaChatCallStream: ollamaChatCallStream as QueryEngineServices['ollamaChatCallStream'],
         executeTool: (name, args) => this.executeTool(name, args),
@@ -487,6 +500,7 @@ export class OllamaChatPanel {
         ollamaChatCallStream: ollamaChatCallStream as AgentExecutorServices['ollamaChatCallStream'],
         openaiCompatChatCallStream: openaiCompatChatCallStream as AgentExecutorServices['openaiCompatChatCallStream'],
         copilotChatCallWithCts: copilotChatCallWithCts as AgentExecutorServices['copilotChatCallWithCts'],
+        preloadOpenAiCompatModel,
         ollamaGenerate,
         ollamaGetContextLength,
         estimateTokens,
@@ -499,7 +513,7 @@ export class OllamaChatPanel {
     );
     // Initialise WhatsApp manager (delegates all WA state and messaging)
     this._wa = new WhatsAppManager(context, {
-      onAgentTrigger: (prompt, model) => this._agentExecutor.handleAgent(prompt, model || undefined, true, true),
+      onAgentTrigger: (prompt, model) => this._agentExecutor.handleCoordinator(prompt, model || undefined, true),
       postToWebview:  (msg) => this._postToWebview(msg as Record<string, unknown>),
       requestPermission: (category, description, toolName) => this.requestPermission(category, description, toolName),
       isAgentRunning: () => this._agentExecutor.isAgentRunning(),
@@ -1190,14 +1204,7 @@ export class OllamaChatPanel {
           OllamaChatPanel.log('OpenAI-compat fetch error from ' + oaiUrl + ': ' + (e instanceof Error ? e.message : String(e)));
         }
       }
-      let copilotModels0: { id: string; name: string; multiplier: string }[] = [];
-      try {
-        const lms0 = await vscode.lm.selectChatModels({ vendor: 'copilot' });
-        const seen0 = new Set<string>();
-        for (const m of lms0) {
-          if (!seen0.has(m.id)) { seen0.add(m.id); const n0 = (m.name || m.family).replace(/\s+\d+x\b|\s+x\d+\b/gi,'').trim(); copilotModels0.push({ id: m.id, name: n0, multiplier: getCopilotMultiplier(m) }); }
-        }
-      } catch { /* Copilot not available */ }
+      const copilotModels0 = await discoverCopilotModels();
       const current = _self.normalizeConfiguredModelId(cfg.get<string>('model') ?? liveModels[0]?.id ?? '');
       // 預熱模型（keep_alive=600s）：讓 Ollama 提前載入，減少第一次請求延遲
       if (current && !current.startsWith('copilot::') && !current.startsWith('openai::')) {
@@ -1337,7 +1344,31 @@ export class OllamaChatPanel {
 
   /** 統一的 postToWebview 入口，在 todo 模式下攔截訊息以累積回應文字。 */
   private _postToWebview(msg: Record<string, unknown>): void {
-    // 累積 agent / ask 的回應文字
+    // ── 新 ToDo 系統：同步進度到 ToDoManager
+    if (this._todoIntegration.isTaskRunning()) {
+      if (msg.type === 'agentChunk' && typeof msg.text === 'string') {
+        this._todoIntegration.appendResponse(msg.text);
+        // 同時更新 ToDoManager（如果有任務在執行）
+        const currentTask = this._todoIntegration.getCurrentTask();
+        if (currentTask && this._toDoManager) {
+          void this._toDoManager.updateTaskProgress(currentTask.taskId, msg.text, false);
+        }
+      } else if (msg.type === 'assistant' && typeof msg.text === 'string') {
+        this._todoIntegration.appendResponse(msg.text);
+        const currentTask = this._todoIntegration.getCurrentTask();
+        if (currentTask && this._toDoManager) {
+          void this._toDoManager.updateTaskProgress(currentTask.taskId, msg.text, false);
+        }
+      } else if (msg.type === 'agentStatus' && msg.running === false) {
+        // Agent 全部輪次結束 → 完成任務
+        const completed = this._todoIntegration.completeTask();
+        if (completed && this._toDoManager) {
+          void this._toDoManager.updateTaskProgress(completed.taskId, undefined, true);
+        }
+      }
+    }
+
+    // ── 舊 ToDo 模式（向後兼容）
     if (this._todoModePrompt !== undefined) {
       if (msg.type === 'agentChunk' && typeof msg.text === 'string') {
         this._todoAccumulator += msg.text;
@@ -1354,6 +1385,7 @@ export class OllamaChatPanel {
         }
       }
     }
+
     this._panel.webview.postMessage(msg);
   }
 
@@ -1468,26 +1500,16 @@ export class OllamaChatPanel {
         }
       } catch { /* server not reachable */ }
     }
-    // GitHub Copilot models
-    try {
-      const copilotModels = await vscode.lm.selectChatModels({ vendor: 'copilot' });
-      const seen = new Set<string>();
-      for (const m of copilotModels) {
-        const id = `copilot::${m.id}`;
-        const rawName = m.name || m.family;
-        const cleanName = rawName.replace(/\s+\d+x\b|\s+x\d+\b/gi, '').trim();
-        if (!seen.has(id)) {
-          seen.add(id);
-          teamModels.push({
-            id,
-            label: cleanName,
-            provider: 'copilot',
-            providerLabel: 'Copilot',
-            multiplier: getCopilotMultiplier(m),
-          });
-        }
-      }
-    } catch { /* Copilot not available */ }
+    // GitHub Copilot models（自動偵測：未安裝／未登入時回傳空陣列）
+    for (const m of await discoverCopilotModels()) {
+      teamModels.push({
+        id: `copilot::${m.id}`,
+        label: m.name,
+        provider: 'copilot',
+        providerLabel: 'Copilot',
+        multiplier: m.multiplier,
+      });
+    }
     const _rolesConfig = cfg.get<Array<{key:string;label:string;emoji:string;color:string;systemPrompt:string}>>('teamRoles', []);
     this._panel.webview.postMessage({ type: 'teamRolesConfig', roles: _rolesConfig });
     this._panel.webview.postMessage({ type: 'teamModelList', models: teamModels });
@@ -1610,6 +1632,27 @@ ${historyText}
         const raw = Buffer.from(bytes).toString('utf8');
         const name = uri.fsPath.split(/[\\/]/).pop() ?? uri.fsPath;
         const content = raw.length > 65536 ? raw.slice(0, 65536) + '\n…（已截斷至 64 KB）' : raw;
+        
+        // ── 增強型 Markdown 上傳：檢測 Provider 資源（Jira、Confluence 等）
+        const isMd = /\.(md|markdown)$/i.test(name);
+        if (isMd) {
+          const extractResult = extractProviderResources(content, name);
+          if (extractResult.extractedResources.length > 0) {
+            // 若偵測到 Provider 資源，先顯示摘要與資源清單
+            const resourcePrompt = generateResourceFetchPrompt(extractResult);
+            this._panel.webview.postMessage({ 
+              type: 'assistant', 
+              text: `📎 **${name}** — ${extractResult.summary}\n\n${resourcePrompt}` 
+            });
+            // 同時附加原始 Markdown 內容（供後續分析）
+            this._panel.webview.postMessage({ type: 'fileAttached', name, content });
+            // 觀察：實際資源內容由 Agent 透過 jira_fetch / confluence_fetch 等工具異步填充
+            // Artifacts Engine 會在 WebView 中漸進式渲染這些資源
+            continue;
+          }
+        }
+        
+        // 非 Markdown 或無 Provider 資源：直接附加檔案內容
         this._panel.webview.postMessage({ type: 'fileAttached', name, content });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -1706,4 +1749,4 @@ export { ollamaDeleteModel, ollamaPullModel, ollamaGetContextLength, ollamaWarmu
 export { ollamaUnloadModel, ollamaGetRunningModels, ollamaListRunningModels } from './providers/OllamaApiClient';
 export { supportsThinking, getCurrentThinkingLevel, getOllamaThinkParam } from './providers/OllamaApiClient';
 export { openaiCompatChatCallStream, fetchOpenAiCompatModels } from './providers/OpenAICompatClient';
-export { getCopilotMultiplier, getCopilotMultiplierById, copilotStreamText, copilotChatCallWithCts } from './providers/OpenAICompatClient';
+export { getCopilotMultiplier, getCopilotMultiplierById, copilotStreamText, copilotChatCallWithCts, discoverCopilotModels } from './providers/OpenAICompatClient';

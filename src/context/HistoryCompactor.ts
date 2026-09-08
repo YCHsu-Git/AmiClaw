@@ -13,7 +13,7 @@
  * LLM 呼叫透過注入 callable，與 provider 解耦。
  */
 
-import { estimateTokensRough } from './TokenBudgetManager';
+import { estimateTokensRough, messageTokenText } from './TokenBudgetManager';
 
 export interface CompactableMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
@@ -181,7 +181,7 @@ export async function compactHistory<T extends CompactableMessage>(
   // Guard: skip compaction when there are too few messages to summarize
   // (avoids wasting a full LLM call on short sessions).
   if (activeMessages.length < minMsgs) {
-    const tokens = activeMessages.reduce((s, m) => s + estimateTokensRough(m.content ?? ''), 0);
+    const tokens = activeMessages.reduce((s, m) => s + estimateTokensRough(messageTokenText(m)), 0);
     return {
       messages,
       summary: '',
@@ -191,7 +191,7 @@ export async function compactHistory<T extends CompactableMessage>(
     };
   }
 
-  const tokensBefore = activeMessages.reduce((s, m) => s + estimateTokensRough(m.content ?? ''), 0);
+  const tokensBefore = activeMessages.reduce((s, m) => s + estimateTokensRough(messageTokenText(m)), 0);
 
   // 呼叫 LLM 產生 summary
   const rawSummary = await caller.summarize(activeMessages as CompactableMessage[], COMPACT_SUMMARY_PROMPT);
@@ -213,7 +213,7 @@ export async function compactHistory<T extends CompactableMessage>(
     : messages.slice(0, messages.length - activeMessages.length);
 
   const newMessages: T[] = [...pre, boundary, ...recentTail];
-  const tokensAfter = newMessages.reduce((s, m) => s + estimateTokensRough(m.content ?? ''), 0);
+  const tokensAfter = newMessages.reduce((s, m) => s + estimateTokensRough(messageTokenText(m)), 0);
 
   return {
     messages: newMessages,

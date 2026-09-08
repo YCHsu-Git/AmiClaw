@@ -36,19 +36,25 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       .msg.assistant{display:flex;justify-content:flex-start}
       pre{background:rgba(0,0,0,0.1);padding:10px 12px;border-radius:6px;white-space:pre-wrap;margin:6px 0;font-size:0.87em;border:1px solid rgba(128,128,128,0.12);font-family:Consolas,'Courier New',monospace}
       .bubble button{font-size:11px;padding:2px 7px;margin:3px 3px 0 0;cursor:pointer;border-radius:4px;background:rgba(128,128,128,0.15);border:1px solid rgba(128,128,128,0.25);color:inherit}
-      #bottomBar{border-top:1px solid rgba(128,128,128,0.12);background:var(--vscode-sideBar-background,var(--vscode-editor-background));padding:7px 9px;display:flex;flex-direction:column;gap:5px}
-      #topBar{display:flex;flex-direction:column;gap:0;padding:0}
-      #topBarPrimary{display:flex;align-items:center;gap:5px;padding:0 2px 3px;flex-wrap:nowrap}
-      #topBarAdvanced{display:none;flex-wrap:wrap;gap:4px;padding:4px 2px 2px;border-top:1px solid rgba(128,128,128,0.12)}
-      #topBarAdvanced.open{display:flex}
-      #topBarToggle{font-size:11px;padding:2px 6px;border-radius:3px;background:rgba(128,128,128,0.1);border:1px solid rgba(128,128,128,0.2);cursor:pointer;color:inherit;opacity:0.65;flex-shrink:0;line-height:1.5;white-space:nowrap}
+      #bottomBar{border-top:1px solid rgba(128,128,128,0.16);background:var(--vscode-sideBar-background,var(--vscode-editor-background));padding:8px 10px;display:flex;flex-direction:column;gap:6px}
+      #topBar{display:flex;flex-direction:column;gap:6px;padding:0}
+      #topBarPrimary{display:grid;grid-template-columns:minmax(190px,.9fr) minmax(280px,1.45fr) minmax(150px,.65fr);align-items:center;gap:8px;padding:0}
+      #topBarAdvanced{display:none;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:8px;padding-top:7px;border-top:1px solid rgba(128,128,128,0.16)}
+      #topBarAdvanced.open{display:grid}
+      .control-section{min-width:0;display:flex;align-items:center;gap:5px;padding:5px 7px;border:1px solid rgba(128,128,128,0.18);border-radius:6px;background:rgba(128,128,128,0.045)}
+      .control-section.advanced-section{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:5px 7px;padding:7px}
+      .control-section-label{grid-column:1/-1;font-size:10px;font-weight:700;color:var(--vscode-descriptionForeground,#999);letter-spacing:0;text-transform:uppercase;line-height:1}
+      .control-section-label.compact-label{display:none}
+      .control-grow{flex:1;min-width:0}
+      .connection-section{justify-content:flex-end;border-color:transparent;background:transparent;padding-right:2px}
+      #topBarToggle{font-size:11px;padding:3px 6px;border-radius:4px;background:rgba(128,128,128,0.1);border:1px solid rgba(128,128,128,0.22);cursor:pointer;color:inherit;opacity:0.72;flex-shrink:0;line-height:1.4;white-space:nowrap}
       #topBarToggle:hover,#topBarToggle.open{opacity:1;background:rgba(128,128,128,0.2)}
       #shadowKeywordsInput{font-size:11px;padding:2px 6px;border-radius:4px;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border,rgba(128,128,128,0.4));min-width:110px;max-width:200px;outline:none;flex:1}
       #shadowKeywordsInput:focus{border-color:var(--vscode-focusBorder,#007fd4)}
-      .toolbar-group{display:flex;align-items:center;gap:4px;flex-wrap:wrap;padding:2px 7px;border:1px solid rgba(128,128,128,0.14);border-radius:8px;background:rgba(128,128,128,0.04);transition:background 0.15s}
+      .toolbar-group{display:flex;align-items:center;gap:4px;flex-wrap:wrap;padding:2px 7px;border:1px solid rgba(128,128,128,0.14);border-radius:6px;background:rgba(128,128,128,0.04);transition:background 0.15s}
       .toolbar-group:hover{background:rgba(128,128,128,0.09)}
       .toolbar-spacer{flex:1 1 auto}
-      #chatSessionSelect{max-width:170px;font-size:12px;padding:3px 6px;background:var(--vscode-dropdown-background);color:var(--vscode-dropdown-foreground);border:1px solid var(--vscode-dropdown-border,rgba(128,128,128,0.4));border-radius:4px}
+      #chatSessionSelect{min-width:0;max-width:none;font-size:12px;padding:3px 6px;background:var(--vscode-dropdown-background);color:var(--vscode-dropdown-foreground);border:1px solid var(--vscode-dropdown-border,rgba(128,128,128,0.4));border-radius:4px}
       #chatSearchBar{display:none;align-items:center;gap:4px;padding:2px 0}
       #chatSearchInput{flex:1;font-size:12px;padding:3px 8px;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border,rgba(128,128,128,0.4));border-radius:4px;outline:none}
       #chatSearchInput:focus{border-color:var(--vscode-focusBorder,#007fd4)}
@@ -58,7 +64,10 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       .search-hit-title{font-weight:600;font-size:11px}
       .search-hit-snippet{opacity:0.65;font-size:11px;white-space:pre-wrap;word-break:break-all}
       .session-tag{font-size:10px;padding:1px 5px;border-radius:9px;background:rgba(79,193,255,0.18);color:var(--vscode-editorInfo-foreground,#4fc1ff);margin-left:3px;vertical-align:middle}
-      #modelSelect{flex:1;min-width:180px;max-width:260px;font-size:12px;padding:3px 6px;background:var(--vscode-dropdown-background);color:var(--vscode-dropdown-foreground);border:1px solid var(--vscode-dropdown-border,rgba(128,128,128,0.4));border-radius:4px}
+      #modelSelect{flex:1;min-width:0;max-width:none;font-size:12px;padding:3px 6px;background:var(--vscode-dropdown-background);color:var(--vscode-dropdown-foreground);border:1px solid var(--vscode-dropdown-border,rgba(128,128,128,0.4));border-radius:4px}
+      #modeSelect{flex:0 0 108px;min-width:0;background:var(--vscode-dropdown-background);color:var(--vscode-dropdown-foreground);border:1px solid var(--vscode-dropdown-border,rgba(128,128,128,0.4))}
+      #connStatus{font-size:11px;opacity:0.78;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right}
+      @media(max-width:760px){#topBarPrimary{grid-template-columns:minmax(0,1fr) auto;gap:6px}.model-section{grid-column:1/-1}.connection-section{display:none}.control-section.advanced-section{grid-template-columns:minmax(0,1fr)}.control-section-label{grid-column:auto}.advanced-section .toolbar-group{padding:0;border:0;background:transparent}.advanced-section select,.advanced-section input{max-width:100%!important;min-width:0!important}}
       .icon-btn{background:none;border:none;cursor:pointer;padding:3px 6px;border-radius:5px;font-size:15px;color:var(--vscode-editor-foreground);opacity:0.68;line-height:1;transition:opacity 0.12s,background 0.12s}
       .icon-btn:hover{opacity:1;background:rgba(128,128,128,0.18)}
       .icon-btn.active{color:var(--vscode-button-background,#0e639c);opacity:1}
@@ -197,23 +206,26 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       .math-inline{font-family:Georgia,serif;color:var(--vscode-editorInfo-foreground,#4fc1ff);font-style:italic;background:rgba(79,193,255,0.08);padding:1px 4px;border-radius:3px;white-space:nowrap}
       .math-block{font-family:Georgia,serif;color:var(--vscode-editorInfo-foreground,#4fc1ff);font-style:italic;background:rgba(79,193,255,0.07);padding:6px 12px;border-radius:4px;display:block;margin:6px 0;white-space:pre-wrap;overflow-x:auto}
       .response-expand-btn { display:block; font-size:11px; padding:2px 10px; margin:4px 0 0; cursor:pointer; border-radius:4px; background:rgba(128,128,128,0.15); border:1px solid rgba(128,128,128,0.3); color:inherit; width:100%; text-align:center }
-      .team-todos-panel { background:rgba(128,128,128,0.06); border:1px solid rgba(128,128,128,0.2); border-radius:6px; padding:6px 10px; margin:8px 0; width:100%; box-sizing:border-box }
-      .team-todos-header { font-size:0.78em; font-weight:700; color:#f7cc65; margin-bottom:5px; display:flex; align-items:center; gap:5px }
-      .team-todo-item { display:flex; align-items:flex-start; gap:5px; padding:2px 0; font-size:0.78em; line-height:1.5 }
-      .team-todo-status { width:14px; text-align:center; flex-shrink:0; padding-top:1px }
-      .team-todo-task { opacity:0.85; line-height:1.4; word-break:break-word }
-      .team-todo-item.t-done .team-todo-task { text-decoration:line-through; opacity:0.42 }
-      .team-todo-item.t-running .team-todo-task { color:#4fc1ff }
-      .team-todo-worker { font-size:0.72em; opacity:0.5; margin-left:3px; font-style:italic; white-space:nowrap }
-      .agent-todos-panel{background:rgba(247,204,101,0.04);border:1px solid rgba(247,204,101,0.28);border-radius:0;padding:8px 14px;width:100%;box-sizing:border-box;border-left:none;border-right:none;border-top:1px solid rgba(247,204,101,0.28);border-bottom:1px solid rgba(128,128,128,0.12);max-height:180px;overflow-y:auto}
-      .agent-todos-header{font-size:0.8em;font-weight:700;color:#f7cc65;margin-bottom:6px;display:flex;align-items:center;gap:8px}
-      .agent-todos-progress-track{flex:1;height:3px;background:rgba(128,128,128,0.2);border-radius:2px;min-width:40px}
-      .agent-todos-progress-fill{height:100%;background:#f7cc65;border-radius:2px;transition:width 0.4s}
-      .agent-todo-item{display:flex;align-items:flex-start;gap:7px;padding:3px 0;font-size:0.82em;line-height:1.5}
-      .agent-todo-icon{width:16px;text-align:center;flex-shrink:0}
-      .agent-todo-text{flex:1;opacity:0.88;line-height:1.4;word-break:break-word}
-      .agent-todo-item.at-done .agent-todo-text{text-decoration:line-through;opacity:0.32}
-      .agent-todo-item.at-active .agent-todo-text{color:#4fc1ff;font-weight:600}
+      .team-todos-panel,.agent-todos-panel{--todo-accent:var(--vscode-editorInfo-foreground,#4fc1ff);--todo-done:var(--vscode-terminal-ansiGreen,#89d185);background:var(--vscode-sideBar-background,var(--vscode-editor-background));border:1px solid rgba(128,128,128,0.24);border-left:3px solid var(--todo-accent);border-radius:6px;box-shadow:0 2px 8px rgba(0,0,0,0.12);padding:10px;margin:8px 0;width:100%;box-sizing:border-box}
+      .agent-todos-panel{--todo-accent:#f7cc65;border-left-width:3px;margin:0;border-radius:0;border-right:none;padding:9px 14px;box-shadow:none;max-height:210px;overflow-y:auto}
+      .team-todos-header,.agent-todos-header{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 10px;align-items:center;margin-bottom:8px}
+      .todo-heading{display:flex;align-items:center;gap:7px;min-width:0;color:var(--todo-accent);font-size:0.8em;font-weight:700;letter-spacing:0}
+      .todo-heading-icon{width:19px;height:19px;display:inline-grid;place-items:center;border-radius:4px;background:color-mix(in srgb,var(--todo-accent) 15%,transparent);font-size:12px;flex-shrink:0}
+      .todo-count{font-size:0.76em;color:var(--vscode-descriptionForeground,#999);font-variant-numeric:tabular-nums;white-space:nowrap}
+      .todo-progress-track,.agent-todos-progress-track{grid-column:1/-1;height:4px;overflow:hidden;background:rgba(128,128,128,0.2);border-radius:2px}
+      .todo-progress-fill,.agent-todos-progress-fill{height:100%;width:0;background:var(--todo-accent);border-radius:inherit;transition:width 0.35s ease}
+      .team-todo-item,.agent-todo-item{display:grid;grid-template-columns:20px 22px minmax(0,1fr) auto;gap:7px;align-items:start;padding:6px 5px;border-top:1px solid rgba(128,128,128,0.12);font-size:0.82em;line-height:1.42;transition:background 0.15s,color 0.15s}
+      .team-todo-item:hover,.agent-todo-item:hover{background:rgba(128,128,128,0.08)}
+      .team-todo-status,.agent-todo-icon{width:18px;height:18px;display:grid;place-items:center;border:1px solid rgba(128,128,128,0.36);border-radius:50%;font-size:10px;line-height:1;flex-shrink:0}
+      .todo-index{font-size:10px;color:var(--vscode-descriptionForeground,#999);font-variant-numeric:tabular-nums;padding-top:2px;text-align:center}
+      .team-todo-task,.agent-todo-text{min-width:0;opacity:0.9;line-height:1.42;overflow-wrap:anywhere}
+      .team-todo-worker{font-size:0.72em;color:var(--vscode-descriptionForeground,#999);background:rgba(128,128,128,0.1);border-radius:3px;padding:1px 5px;white-space:nowrap;max-width:110px;overflow:hidden;text-overflow:ellipsis}
+      .team-todo-item.t-done .team-todo-status,.agent-todo-item.at-done .agent-todo-icon{color:var(--todo-done);border-color:color-mix(in srgb,var(--todo-done) 65%,transparent);background:color-mix(in srgb,var(--todo-done) 12%,transparent)}
+      .team-todo-item.t-done .team-todo-task,.agent-todo-item.at-done .agent-todo-text{color:var(--vscode-descriptionForeground,#999);text-decoration:line-through;opacity:0.58}
+      .team-todo-item.t-running,.agent-todo-item.at-active{background:color-mix(in srgb,var(--todo-accent) 8%,transparent)}
+      .team-todo-item.t-running .team-todo-status,.agent-todo-item.at-active .agent-todo-icon{color:var(--todo-accent);border-color:var(--todo-accent);animation:todoPulse 1.4s ease-in-out infinite}
+      .team-todo-item.t-running .team-todo-task,.agent-todo-item.at-active .agent-todo-text{color:var(--todo-accent);font-weight:600}
+      @keyframes todoPulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--todo-accent) 0%,transparent)}50%{box-shadow:0 0 0 3px color-mix(in srgb,var(--todo-accent) 18%,transparent)}}
       /* Shadow Staging Panel — VS Code diff toolbar 风格 */
       #shadowPanel{display:none;border-top:1px solid rgba(128,128,128,0.2);background:var(--vscode-editor-background);box-sizing:border-box;width:100%;user-select:none}
       .shadow-bar{display:flex;align-items:center;gap:0;padding:0 8px;height:28px;font-size:12px;cursor:pointer;border-bottom:1px solid transparent;transition:background 0.1s}
@@ -427,7 +439,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
     <div id="chat"></div>
     <div id="agentTodosPanel" style="display:none">
       <div class="agent-todos-panel">
-        <div class="agent-todos-header"><span id="agTodosTitle"></span><div class="agent-todos-progress-track"><div class="agent-todos-progress-fill" id="agTodosFill" style="width:0%"></div></div></div>
+        <div class="agent-todos-header"><div class="todo-heading"><span class="todo-heading-icon">&#x2713;</span><span id="agTodosTitle">任務清單</span></div><span class="todo-count" id="agTodosCount"></span><div class="agent-todos-progress-track"><div class="agent-todos-progress-fill" id="agTodosFill" style="width:0%"></div></div></div>
         <div id="agTodosList"></div>
       </div>
     </div>
@@ -450,37 +462,47 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
     <div id="bottomBar">
       <div id="topBar">
         <div id="topBarPrimary">
-          <select id="chatSessionSelect" aria-label="選擇聊天" style="max-width:130px;font-size:12px;padding:3px 6px;background:var(--vscode-dropdown-background);color:var(--vscode-dropdown-foreground);border:1px solid var(--vscode-dropdown-border,rgba(128,128,128,0.4));border-radius:4px"></select>
-          <button class="icon-btn" id="newChat" title="新增聊天" aria-label="新增聊天">➕</button>
-          <button id="topBarToggle" title="進階選項（聊天管理、思考等級、工具面板）">⚙ ▾</button>
-          <select id="modelSelect" aria-label="選擇模型" style="flex:1;min-width:80px;max-width:220px;font-size:12px;padding:3px 6px;background:var(--vscode-dropdown-background);color:var(--vscode-dropdown-foreground);border:1px solid var(--vscode-dropdown-border,rgba(128,128,128,0.4));border-radius:4px">${optionsHtml}</select>
-          <select id="modeSelect" aria-label="互動模式" title="互動模式" style="font-size:12px;padding:3px 6px;border-radius:4px">
+          <div class="control-section session-section" role="group" aria-label="聊天管理">
+            <select id="chatSessionSelect" class="control-grow" aria-label="選擇聊天"></select>
+            <button class="icon-btn" id="newChat" title="新增聊天" aria-label="新增聊天">➕</button>
+            <button id="topBarToggle" title="顯示進階設定" aria-label="顯示進階設定" aria-expanded="false" aria-controls="topBarAdvanced">⚙ ▾</button>
+            <button class="icon-btn" id="clear" title="清除對話" aria-label="清除對話">🗑</button>
+          </div>
+          <div class="control-section model-section" role="group" aria-label="模型與互動模式">
+            <select id="modelSelect" aria-label="選擇模型">${optionsHtml}</select>
+            <select id="modeSelect" aria-label="互動模式" title="互動模式" style="font-size:12px;padding:3px 6px;border-radius:4px">
             <option value="ask">💬 Ask</option>
             <option value="agent" selected>🤖 Agent</option>
             <option value="team">👥 Team</option>
             <option value="compare">🆚 Compare</option>
             <option value="debate">⚔️ Debate</option>
-          </select>
-
-          <button class="icon-btn" id="clear" title="清除對話" aria-label="清除對話">🗑</button>
-          <span class="toolbar-spacer"></span>
-          <span id="connStatus" style="font-size:11px;opacity:0.8;flex-shrink:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">\u9023\u7dda\uff1a\u6aa2\u67e5\u4e2d\u2026</span>
+            </select>
+          </div>
+          <div class="control-section connection-section"><span id="connStatus">\u9023\u7dda\uff1a\u6aa2\u67e5\u4e2d\u2026</span></div>
         </div>
         <div id="topBarAdvanced">
-          <div class="toolbar-group" aria-label="聊天管理">
+          <div class="control-section advanced-section" aria-label="聊天管理">
+            <span class="control-section-label">聊天</span>
+            <div class="toolbar-group">
             <button class="icon-btn" id="renameChat" title="設定聊天標題" aria-label="設定聊天標題">&#x1F3F7;&#xFE0F;</button>
             <button class="icon-btn" id="deleteChat" title="刪除此聊天" aria-label="刪除聊天">&#x1F5D1;&#xFE0F;</button>
             <button class="icon-btn" id="exportChat" title="匯出對話" aria-label="匯出對話">&#x1F4E4;</button>
             <button class="icon-btn" id="importChat" title="匯入對話" aria-label="匯入對話">&#x1F4E5;</button>
             <button class="icon-btn" id="searchChatBtn" title="搜尋所有對話" aria-label="搜尋所有對話">&#x1F50D;</button>
+            </div>
           </div>
-          <div class="toolbar-group" aria-label="模型與供應商">
+          <div class="control-section advanced-section" aria-label="模型與供應商">
+            <span class="control-section-label">模型與連線</span>
+            <div class="toolbar-group">
             <span id="providerBadge" class="provider-badge" data-provider="ollama" title="目前供應商">Ollama</span>
             <span id="modelMultiplier" style="font-size:11px;opacity:0.65;padding:0 3px;white-space:nowrap"></span>
             <button class="icon-btn" id="refreshModels" title="重整模型 / 測試連線" aria-label="重整模型 / 測試連線">🔄</button>
             <button class="icon-btn" id="manageModels" title="管理 Ollama 模型（新增 / 刪除）" aria-label="管理 Ollama 模型">⚙️</button>
+            </div>
           </div>
-          <div class="toolbar-group" aria-label="附加與思考">
+          <div class="control-section advanced-section" aria-label="附加與思考">
+            <span class="control-section-label">推理與脈絡</span>
+            <div class="toolbar-group">
             <button class="icon-btn" id="pickFile" title="附加檔案" aria-label="附加檔案">📎</button>
             <button class="icon-btn" id="toggleStream" title="切換串流模式" aria-label="切換串流模式">⚡</button>
             <select id="thinkLevelSelect" aria-label="思考等級" title="思考等級：off 強制關閉、low/medium/high/max 傳對應等級給 Ollama（thinking 模型生效）" style="font-size:12px;padding:3px 6px;border-radius:4px">
@@ -499,8 +521,11 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
               <option value="">🕵️ 同主人格</option>
             </select>
             <input type="text" id="shadowKeywordsInput" placeholder="督促觸發詞，逗號分隔" title="影子督促觸發詞：prompt 含任一詞時啟動審查（逗號分隔，留空還原預設）" aria-label="影子督促觸發詞">
+            </div>
           </div>
-          <div class="toolbar-group" aria-label="工具與面板">
+          <div class="control-section advanced-section" aria-label="工具與面板">
+            <span class="control-section-label">工作區與自動化</span>
+            <div class="toolbar-group">
             <button class="icon-btn" id="memBtn" title="記憶管理" aria-label="記憶管理">🧠</button>
             <button class="icon-btn" id="statsBtn" title="使用統計 / 效能分析" aria-label="使用統計 / 效能分析">📊</button>
             <select id="permModeSelect" aria-label="權限模式" title="工具呼叫的批准模式：手動 / AutoPilot 自動判斷 / 全自動批准" style="font-size:12px;padding:3px 6px;border-radius:4px">
@@ -512,6 +537,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
             <button class="icon-btn" id="organizePhotosBtn" title="整理照片（辨識人物 / 行為並分類）" aria-label="整理照片">🖼️</button>
             <button class="icon-btn" id="debugBtn" title="Debug Console" aria-label="Debug Console" style="font-size:12px;">🐛</button>
             <button class="icon-btn" id="proactiveBtn" title="自主連續模式：啟動後 AI 持續執行 tick，直到任務完成或手動停止" aria-label="自主連續模式">🔄</button>
+            </div>
           </div>
         </div>
       </div>
@@ -931,6 +957,12 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           else if (msg.type === 'streamAbort')   { setBreathState(false); clearStreamThinkingPlaceholder(); if (_streamNode && chat.contains(_streamNode)) { _streamNode.remove(); } _streamNode = null; }
           else if (msg.type === 'streamEnd')     { setBreathState(false); clearStreamThinkingPlaceholder(); _agentStepNode = null; if (!_agentStatusRunning) { setRunningState(false); }
             var _sbE = _streamNode && chat.contains(_streamNode) ? _streamNode.querySelector('.bubble') : null;
+            // 此輪串流未產生任何實際內容（例如 agent 模式直接呼叫工具、無前導文字）時，移除空氣泡，避免留下只剩淡淡 token 徽章的空框
+            if (_sbE && !_sbE.querySelector('.response-body') && !_sbE.querySelector('details.think')) {
+              _streamNode.remove();
+              _streamNode = null; _lastStreamTokens = 0; _lastStreamTps = 0; _currentStreamText = '';
+              return;
+            }
             if (_sbE) {
               var _tb = _sbE.querySelector('.stream-token-badge');
               if (!_tb) { _tb = document.createElement('span'); _tb.className = 'stream-token-badge'; _tb.style.cssText = 'font-size:10px;opacity:0.5;margin-top:3px;display:block'; _sbE.appendChild(_tb); }
@@ -1020,6 +1052,14 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
               if (statusBar) statusBar.textContent = _lastTokenInfo || (agentMode ? '\ud83e\udd16 Agent \u6a21\u5f0f' : '');
             }
             _agentStatusRunning = !!msg.running; setRunningState(msg.running);
+          }
+          else if (msg.type === 'agentProgress') {
+            if (statusBar) {
+              var _agentProgressVal = Number(msg.percent || 0);
+              var _safeProgress = Number.isFinite(_agentProgressVal) ? Math.max(0, Math.min(100, _agentProgressVal)) : 0;
+              var _agentProgressLabel = typeof msg.text === 'string' && msg.text ? msg.text : 'Agent 執行中';
+              statusBar.textContent = _agentProgressLabel + ' (' + _safeProgress + '%)';
+            }
           }
           else if (msg.type === 'agentStep')     { appendAgentStep(msg.icon, msg.title, msg.fullPath, !!msg.isShadow); }
           else if (msg.type === 'compactUpdate')  { handleCompactUpdate(msg); }
@@ -1479,11 +1519,14 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       var topBarToggle = document.getElementById('topBarToggle');
       var topBarAdvanced = document.getElementById('topBarAdvanced');
       if (topBarToggle && topBarAdvanced) {
-        try { if (localStorage.getItem('amiClaw_topBarOpen') === '1') { topBarAdvanced.classList.add('open'); topBarToggle.classList.add('open'); topBarToggle.textContent = '⚙ ▴'; } } catch(e) {}
+        try { if (localStorage.getItem('amiClaw_topBarOpen') === '1') { topBarAdvanced.classList.add('open'); topBarToggle.classList.add('open'); topBarToggle.textContent = '⚙ ▴'; topBarToggle.title = '隱藏進階設定'; topBarToggle.setAttribute('aria-label', '隱藏進階設定'); topBarToggle.setAttribute('aria-expanded', 'true'); } } catch(e) {}
         topBarToggle.addEventListener('click', function() {
           var open = topBarAdvanced.classList.toggle('open');
           topBarToggle.classList.toggle('open', open);
           topBarToggle.textContent = open ? '⚙ ▴' : '⚙ ▾';
+          topBarToggle.title = open ? '隱藏進階設定' : '顯示進階設定';
+          topBarToggle.setAttribute('aria-label', topBarToggle.title);
+          topBarToggle.setAttribute('aria-expanded', String(open));
           try { localStorage.setItem('amiClaw_topBarOpen', open ? '1' : '0'); } catch(e) {}
         });
       }
@@ -2716,15 +2759,22 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         var wrap = document.createElement('div'); wrap.className = 'msg';
         var bub = document.createElement('div'); bub.className = 'team-todos-panel';
         var hdr = document.createElement('div'); hdr.className = 'team-todos-header';
-        var ttl = document.createElement('span'); ttl.id = 'todosTitle'; ttl.textContent = '\u4efb\u52d9\u6e05\u55ae (0/' + tasks.length + ')';
-        hdr.appendChild(document.createTextNode('\uD83D\uDCCB ')); hdr.appendChild(ttl);
+        var heading = document.createElement('div'); heading.className = 'todo-heading';
+        var headingIcon = document.createElement('span'); headingIcon.className = 'todo-heading-icon'; headingIcon.textContent = '\u2713';
+        var ttl = document.createElement('span'); ttl.id = 'todosTitle'; ttl.textContent = '\u4efb\u52d9\u6e05\u55ae';
+        heading.appendChild(headingIcon); heading.appendChild(ttl);
+        var count = document.createElement('span'); count.className = 'todo-count'; count.id = 'todosCount'; count.textContent = '0/' + tasks.length + ' \u5df2\u5b8c\u6210';
+        var track = document.createElement('div'); track.className = 'todo-progress-track';
+        var fill = document.createElement('div'); fill.className = 'todo-progress-fill'; fill.id = 'todosFill';
+        track.appendChild(fill); hdr.appendChild(heading); hdr.appendChild(count); hdr.appendChild(track);
         bub.appendChild(hdr);
         for (var i = 0; i < tasks.length; i++) {
           var row = document.createElement('div'); row.className = 'team-todo-item'; row.id = 'todo_item_' + i;
           var st = document.createElement('span'); st.className = 'team-todo-status'; st.textContent = '\u23f3';
+          var number = document.createElement('span'); number.className = 'todo-index'; number.textContent = String(i + 1).padStart(2, '0');
           var tk = document.createElement('span'); tk.className = 'team-todo-task'; tk.textContent = tasks[i];
           var wk = document.createElement('span'); wk.className = 'team-todo-worker'; wk.id = 'todo_worker_' + i;
-          row.appendChild(st); row.appendChild(tk); row.appendChild(wk); bub.appendChild(row);
+          row.appendChild(st); row.appendChild(number); row.appendChild(tk); row.appendChild(wk); bub.appendChild(row);
         }
         wrap.appendChild(bub); chat.appendChild(wrap); chat.scrollTop = chat.scrollHeight;
         _todosPanel = bub; _todoChecked = 0;
@@ -2737,7 +2787,8 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         if (status === 'done') {
           _todoChecked++;
           var total = _todosPanel ? _todosPanel.querySelectorAll('.team-todo-item').length : 0;
-          var ttl2 = document.getElementById('todosTitle'); if (ttl2) ttl2.textContent = '\u4efb\u52d9\u6e05\u55ae (' + _todoChecked + '/' + total + ')';
+          var count2 = document.getElementById('todosCount'); if (count2) count2.textContent = _todoChecked + '/' + total + ' \u5df2\u5b8c\u6210';
+          var fill2 = document.getElementById('todosFill'); if (fill2) fill2.style.width = (total > 0 ? Math.round(_todoChecked / total * 100) : 0) + '%';
         }
       }
 
@@ -2748,7 +2799,9 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         panel.style.display = '';
         var done = todos.filter(function(t) { return t.done; }).length;
         var ttl2 = document.getElementById('agTodosTitle');
-        if (ttl2) ttl2.textContent = '\uD83D\uDCCB \u4efb\u52d9\u6e05\u55ae (' + done + '/' + todos.length + ')';
+        if (ttl2) ttl2.textContent = '\u4efb\u52d9\u6e05\u55ae';
+        var count2 = document.getElementById('agTodosCount');
+        if (count2) count2.textContent = done + '/' + todos.length + ' \u5df2\u5b8c\u6210';
         var fill2 = document.getElementById('agTodosFill');
         if (fill2) fill2.style.width = (todos.length > 0 ? Math.round(done / todos.length * 100) : 0) + '%';
         var list2 = document.getElementById('agTodosList'); if (!list2) return;
@@ -2761,9 +2814,11 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           row.className = 'agent-todo-item' + (t.done ? ' at-done' : isRunning ? ' at-active' : '');
           var icon = document.createElement('span'); icon.className = 'agent-todo-icon';
           icon.textContent = t.done ? '\u2705' : isRunning ? '\u23f3' : '\uD83D\uDCCB';
+          var number = document.createElement('span'); number.className = 'todo-index'; number.textContent = String(todos.indexOf(t) + 1).padStart(2, '0');
           var text = document.createElement('span'); text.className = 'agent-todo-text';
           text.textContent = t.text;
-          row.appendChild(icon); row.appendChild(text); list2.appendChild(row);
+          var spacer = document.createElement('span'); spacer.className = 'team-todo-worker'; spacer.textContent = t.done ? '\u5b8c\u6210' : isRunning ? '\u57f7\u884c\u4e2d' : '\u7b49\u5f85\u4e2d';
+          row.appendChild(icon); row.appendChild(number); row.appendChild(text); row.appendChild(spacer); list2.appendChild(row);
         });
       }
 

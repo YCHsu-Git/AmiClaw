@@ -5,6 +5,7 @@ import * as path from 'path';
 const exec = promisify(nodeExec);
 import { OllamaChatPanel } from './ollama-chat';
 import { setAutoPilotActive, setAutoPilotEnabledBySetting } from './autopilot';
+import { ToDoManager } from './services/ToDoManager';
 
 interface ChatSessionInfo { id: string; title: string; }
 
@@ -91,92 +92,51 @@ export function activate(context: vscode.ExtensionContext) {
     OllamaChatPanel.reportDiagnostic('createSilent failed', e);
   }
 
-  // ── AmiClawToClaudeToDo.md 監聽器：存檔時自動將內容送入 Agent ──────────────
-  const todoLog = vscode.window.createOutputChannel('AmiClaw-TodoWatcher');
-  context.subscriptions.push(todoLog);
+  // ── 新 ToDoManager 系統：持久化、重試、斷線恢復 ──────────────────────────────
+  const toDoManager = new ToDoManager(context);
+  void toDoManager.initialize().catch(e => {
+    OllamaChatPanel.reportDiagnostic('ToDoManager 初始化失敗', e);
+  });
 
-  // ── 對話記錄回呼：Agent 完成後將提示 + 回應 append 到 AmiClawTodoLog.md ────
-  OllamaChatPanel.onTodoComplete = async (prompt: string, response: string) => {
-    const folders = vscode.workspace.workspaceFolders ?? [];
-    // 找到 AmiClawToClaudeToDo.md 所在的 folder，把 log 放在同目錄
-    let logFolder = folders[0]?.uri;
-    for (const folder of folders) {
-      try {
-        await vscode.workspace.fs.stat(vscode.Uri.joinPath(folder.uri, 'AmiClawToClaudeToDo.md'));
-        logFolder = folder.uri;
-        break;
-      } catch { /* 不在這個 folder */ }
-    }
-    if (!logFolder) { return; }
-    const logUri = vscode.Uri.joinPath(logFolder, 'AmiClawTodoLog.md');
-    const ts = new Date().toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
-    const entry = `\n---\n## 📋 ${ts} 任務\n${prompt}\n\n## 🤖 ${ts} Agent 回應\n${response}\n`;
-    try {
-      // 追加到已有的 log（如果存在），否則建立新檔
-      let existing = '';
-      try {
-        const b = await vscode.workspace.fs.readFile(logUri);
-        existing = Buffer.from(b).toString('utf8');
-      } catch { /* 第一次建立 */ }
-      const newContent = Buffer.from(existing + entry, 'utf8');
-      await vscode.workspace.fs.writeFile(logUri, newContent);
-      todoLog.appendLine(`[onTodoComplete] 已寫入 ${logUri.fsPath}（+${entry.length} 字）`);
-      vscode.window.setStatusBarMessage(`📝 AmiClaw：對話已記錄到 AmiClawTodoLog.md`, 5000);
-    } catch (e) {
-      todoLog.appendLine(`[onTodoComplete] 寫入失敗: ${(e as Error)?.message ?? e}`);
-    }
-  };
-
-  let _todoDebounce: ReturnType<typeof setTimeout> | undefined;
-
-  async function processTodoFile(uri: vscode.Uri) {
-    clearTimeout(_todoDebounce);
-    _todoDebounce = setTimeout(async () => {
-      try {
-        todoLog.appendLine(`[processTodoFile] 觸發: ${uri.fsPath}`);
-        const bytes = await vscode.workspace.fs.readFile(uri);
-        const prompt = Buffer.from(bytes).toString('utf8').trim();
-        if (!prompt) {
-          todoLog.appendLine('[processTodoFile] 檔案為空，跳過');
-          return;
+  // 連接 ToDoManager 與 Agent 執行流程
+  toDoManager.onTaskStatusChanged((task) => {
+    // 當任務完成時，記錄到 AmiClawTodoLog.md
+    if (task.status === 'completed' && task.response) {
+      const folders = vscode.workspace.workspaceFolders ?? [];
+      void (async () => {
+        let logFolder = folders[0]?.uri;
+        for (const folder of folders) {
+          try {
+            await vscode.workspace.fs.stat(vscode.Uri.joinPath(folder.uri, 'AmiClawToClaudeToDo.md'));
+            logFolder = folder.uri;
+            break;
+          } catch { /* 不在這個 folder */ }
         }
-        todoLog.appendLine(`[processTodoFile] 內容長度=${prompt.length}，送入 agentSend`);
-        // 確保 panel 已建立，再進入 todo 模式
-        await OllamaChatPanel.createOrShow(context);
-        OllamaChatPanel.currentPanel?.enterTodoMode(prompt);
-        const send = () => OllamaChatPanel.currentPanel?.postMessageToWebview({ type: 'externalAgentSend', prompt });
-        if (OllamaChatPanel.currentPanel) { send(); } else { setTimeout(send, 700); }
-        vscode.window.setStatusBarMessage(`🤖 AmiClaw：已讀取 AmiClawToClaudeToDo.md (${prompt.length} 字)`, 5000);
-      } catch (e) {
-        const msg = (e as Error)?.message ?? String(e);
-        todoLog.appendLine(`[processTodoFile] 錯誤: ${msg}`);
-        vscode.window.showErrorMessage(`AmiClaw 讀取 AmiClawToClaudeToDo.md 失敗：${msg}`);
-      }
-    }, 500);
-  }
+        if (!logFolder) return;
 
-  // 對每個 workspace folder 分別建立 RelativePattern watcher（multi-root 最可靠作法）
-  function registerTodoWatchers(folders: readonly vscode.WorkspaceFolder[]) {
-    for (const folder of folders) {
-      const pattern = new vscode.RelativePattern(folder, 'AmiClawToClaudeToDo.md');
-      const w = vscode.workspace.createFileSystemWatcher(pattern, false, false, true);
-      w.onDidCreate(processTodoFile);
-      w.onDidChange(processTodoFile);
-      context.subscriptions.push(w);
-      todoLog.appendLine(`[init] 監聽 ${folder.uri.fsPath}/AmiClawToClaudeToDo.md`);
+        const logUri = vscode.Uri.joinPath(logFolder, 'AmiClawTodoLog.md');
+        const ts = new Date().toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
+        const entry = `\n---\n## 📋 ${ts} 任務 (ID: ${task.id})\n${task.prompt}\n\n## 🤖 ${ts} Agent 回應\n${task.response}\n`;
+        try {
+          let existing = '';
+          try {
+            const b = await vscode.workspace.fs.readFile(logUri);
+            existing = Buffer.from(b).toString('utf8');
+          } catch { /* 第一次建立 */ }
+          const newContent = Buffer.from(existing + entry, 'utf8');
+          await vscode.workspace.fs.writeFile(logUri, newContent);
+          vscode.window.setStatusBarMessage(`📝 AmiClaw：任務 ${task.id} 已完成並記錄`, 5000);
+        } catch (e) {
+          OllamaChatPanel.reportDiagnostic('ToDoLog 寫入失敗', e);
+        }
+      })();
     }
-  }
+  });
 
-  registerTodoWatchers(vscode.workspace.workspaceFolders ?? []);
+  // 暴露 ToDoManager 給 ollama-chat.ts
+  (OllamaChatPanel as any)._toDoManager = toDoManager;
 
-  // 若之後動態加入 workspace folder，也自動加 watcher
-  context.subscriptions.push(
-    vscode.workspace.onDidChangeWorkspaceFolders((e) => {
-      registerTodoWatchers(e.added);
-    })
-  );
-
-  // 手動命令備用：Command Palette → "AmiClaw: 執行 AmiClawToClaudeToDo.md"
+  // ── 手動命令備用：Command Palette → "AmiClaw: 執行 AmiClawToClaudeToDo.md" ──
   context.subscriptions.push(
     vscode.commands.registerCommand('amiAiClaw.runTodoFile', async () => {
       const folders = vscode.workspace.workspaceFolders ?? [];
@@ -184,7 +144,7 @@ export function activate(context: vscode.ExtensionContext) {
         const uri = vscode.Uri.joinPath(folder.uri, 'AmiClawToClaudeToDo.md');
         try {
           await vscode.workspace.fs.stat(uri);   // 確認檔案存在
-          await processTodoFile(uri);
+          await toDoManager.processNextTask();
           return;
         } catch { /* 此 folder 沒有該檔案，繼續找下一個 */ }
       }
@@ -211,14 +171,14 @@ export function activate(context: vscode.ExtensionContext) {
   async function clearTodoFiles(todoUri: vscode.Uri, alsoClearLog: boolean): Promise<void> {
     const empty = new Uint8Array(0);
     await vscode.workspace.fs.writeFile(todoUri, empty);
-    todoLog.appendLine(`[clearTodoFile] 已清空 ${todoUri.fsPath}`);
+    OllamaChatPanel.log(`[clearTodoFile] 已清空 ${todoUri.fsPath}`);
     let clearedLog = false;
     if (alsoClearLog) {
       const logUri = vscode.Uri.joinPath(vscode.Uri.file(path.dirname(todoUri.fsPath)), 'AmiClawTodoLog.md');
       try {
         await vscode.workspace.fs.stat(logUri);
         await vscode.workspace.fs.writeFile(logUri, empty);
-        todoLog.appendLine(`[clearTodoFile] 已清空 ${logUri.fsPath}`);
+        OllamaChatPanel.log(`[clearTodoFile] 已清空 ${logUri.fsPath}`);
         clearedLog = true;
       } catch { /* log 檔不存在，跳過 */ }
     }
@@ -245,8 +205,64 @@ export function activate(context: vscode.ExtensionContext) {
         await clearTodoFiles(uri, alsoClearLog);
       } catch (e) {
         const msg = (e as Error)?.message ?? String(e);
-        todoLog.appendLine(`[clearTodoFile] 錯誤: ${msg}`);
+        OllamaChatPanel.log(`[clearTodoFile] 錯誤: ${msg}`);
         vscode.window.showErrorMessage(`AmiClaw 清空 AmiClawToClaudeToDo.md 失敗：${msg}`);
+      }
+    })
+  );
+
+  // Command Palette → "AmiClaw: 清除工作目錄所有紀錄與資料"
+  context.subscriptions.push(
+    vscode.commands.registerCommand('amiAiClaw.clearWorkspaceData', async () => {
+      const folders = vscode.workspace.workspaceFolders ?? [];
+      if (folders.length === 0) {
+        vscode.window.showWarningMessage('尚未開啟任何工作目錄');
+        return;
+      }
+
+      // 找出各 workspace folder 底下實際存在的 .amiclaw 資料夾
+      const targets: { dir: vscode.Uri }[] = [];
+      for (const folder of folders) {
+        const dir = vscode.Uri.joinPath(folder.uri, '.amiclaw');
+        try {
+          await vscode.workspace.fs.stat(dir);
+          targets.push({ dir });
+        } catch { /* 該 folder 沒有 .amiclaw 資料夾，跳過 */ }
+      }
+      if (targets.length === 0) {
+        vscode.window.showInformationMessage('找不到任何 .amiclaw 資料夾，無需清除');
+        return;
+      }
+
+      const list = targets.map(t => `• ${t.dir.fsPath}`).join('\n');
+      const confirm = await vscode.window.showWarningMessage(
+        `即將永久刪除以下 AmiClaw 資料夾（含記憶、待辦隊列、workflow、輸出檔等）：\n${list}\n\n此動作無法復原，確定要繼續嗎？`,
+        { modal: true },
+        '刪除'
+      );
+      if (confirm !== '刪除') { return; }
+
+      let successCount = 0;
+      const errors: string[] = [];
+      for (const t of targets) {
+        try {
+          await vscode.workspace.fs.delete(t.dir, { recursive: true, useTrash: false });
+          successCount++;
+          OllamaChatPanel.log(`[clearWorkspaceData] 已刪除 ${t.dir.fsPath}`);
+        } catch (e) {
+          const msg = (e as Error)?.message ?? String(e);
+          errors.push(`${t.dir.fsPath}: ${msg}`);
+          OllamaChatPanel.log(`[clearWorkspaceData] 刪除失敗 ${t.dir.fsPath}: ${msg}`);
+        }
+      }
+
+      // .amiclaw/todo-queue.json 已被刪除，重置 ToDoManager 記憶體狀態避免之後又寫回舊資料
+      toDoManager.resetQueue();
+
+      if (errors.length > 0) {
+        vscode.window.showErrorMessage(`AmiClaw 清除資料部分失敗：\n${errors.join('\n')}`);
+      } else {
+        vscode.window.setStatusBarMessage(`🧹 AmiClaw：已清除 ${successCount} 個工作目錄的 .amiclaw 資料`, 5000);
       }
     })
   );

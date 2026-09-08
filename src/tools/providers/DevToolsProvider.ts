@@ -10,7 +10,7 @@ import * as https from 'https';
 import { URL } from 'url';
 import type { IToolProvider, ToolExecutionContext } from './IToolProvider';
 
-const TOOLS = new Set(['lint_fix','run_tests','generate_docs','refactor_suggest','organize_photos','db_query','agent_run_tool']);
+const TOOLS = new Set(['lint_fix','run_tests','generate_docs','refactor_suggest','organize_photos','db_query','agent_run_tool','usage_analysis','shadow_test']);
 
 export class DevToolsProvider implements IToolProvider {
   readonly tools: ReadonlySet<string> = TOOLS;
@@ -24,6 +24,8 @@ export class DevToolsProvider implements IToolProvider {
       case 'organize_photos':  return this._organizePhotos(args, ctx);
       case 'db_query':         return this._dbQuery(args, ctx);
       case 'agent_run_tool':   return this._agentRunTool(args, ctx);
+      case 'usage_analysis':   return this._usageAnalysis(args, ctx);
+      case 'shadow_test':      return this._shadowTest(args, ctx);
       default: return Promise.resolve(`DevToolsProvider: unknown tool "${name}"`);
     }
   }
@@ -201,6 +203,119 @@ export class DevToolsProvider implements IToolProvider {
     if (target === 'agent_run_tool' || target === 'agent:run_tool') return Promise.resolve('錯誤：agent_run_tool 不能遞迴呼叫自身');
     const rawArgs = (typeof args.args==='object'&&args.args!==null?args.args : typeof args.tool_args==='object'&&args.tool_args!==null?args.tool_args : typeof args.parameters==='object'&&args.parameters!==null?args.parameters : typeof args.input==='object'&&args.input!==null?args.input : {}) as Record<string,unknown>;
     return ctx.executeTool(target, rawArgs);
+  }
+
+  // ── usage_analysis ──────────────────────────────────────────────────────────
+  private async _usageAnalysis(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<string> {
+    const topN = Math.min(20, Math.max(1, Number(args.top_n ?? 8)));
+    const sortBy = String(args.sort_by ?? 'cost').toLowerCase();
+    const stats = ctx.callbacks.getExtensionContext().globalState.get<Record<string, {
+      tokens?: number;
+      inputTokens?: number;
+      outputTokens?: number;
+      costUsd?: number;
+      calls?: number;
+      toolCalls?: number;
+      multiplier?: string;
+      isCopilot?: boolean;
+    }>>('amiAiClaw.usageStats') ?? {};
+
+    const rows = Object.entries(stats).map(([model, value]) => ({
+      model,
+      tokens: value.tokens ?? 0,
+      inputTokens: value.inputTokens ?? 0,
+      outputTokens: value.outputTokens ?? 0,
+      costUsd: value.costUsd ?? 0,
+      calls: value.calls ?? 0,
+      toolCalls: value.toolCalls ?? 0,
+      multiplier: value.multiplier ?? '',
+      isCopilot: !!value.isCopilot,
+    }));
+
+    const total = rows.reduce((acc, row) => {
+      acc.tokens += row.tokens;
+      acc.inputTokens += row.inputTokens;
+      acc.outputTokens += row.outputTokens;
+      acc.costUsd += row.costUsd;
+      acc.calls += row.calls;
+      acc.toolCalls += row.toolCalls;
+      return acc;
+    }, { tokens: 0, inputTokens: 0, outputTokens: 0, costUsd: 0, calls: 0, toolCalls: 0 });
+
+    const key = sortBy === 'tokens' ? 'tokens' : sortBy === 'calls' ? 'calls' : 'costUsd';
+    rows.sort((a, b) => (b[key] as number) - (a[key] as number));
+
+    return JSON.stringify({
+      generatedAt: new Date().toISOString(),
+      modelCount: rows.length,
+      totals: {
+        tokens: total.tokens,
+        inputTokens: total.inputTokens,
+        outputTokens: total.outputTokens,
+        costUsd: Number(total.costUsd.toFixed(6)),
+        calls: total.calls,
+        toolCalls: total.toolCalls,
+      },
+      top: rows.slice(0, topN).map((r) => ({
+        model: r.model,
+        provider: r.isCopilot ? 'copilot' : (r.model.startsWith('openai::') ? 'openai' : 'ollama'),
+        tokens: r.tokens,
+        inputTokens: r.inputTokens,
+        outputTokens: r.outputTokens,
+        costUsd: Number(r.costUsd.toFixed(6)),
+        calls: r.calls,
+        toolCalls: r.toolCalls,
+        multiplier: r.multiplier,
+      })),
+    }, null, 2);
+  }
+
+  // ── shadow_test ─────────────────────────────────────────────────────────────
+  private async _shadowTest(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<string> {
+    const sandbox = ctx.callbacks.getSandboxManager?.();
+    if (!sandbox) {
+      return '目前環境未注入 SandboxManager，無法執行 shadow_test';
+    }
+
+    const verify = Boolean(args.verify ?? true);
+    if (verify) {
+      const allowed = await ctx.requestPermission('run', '執行影子模式驗證（shadow verify）', 'shadow_test');
+      if (!allowed) {
+        return '使用者已拒絕執行 shadow_test 驗證';
+      }
+    }
+
+    const state = sandbox.getState();
+    const ops = state.files.reduce<Record<string, number>>((acc, file) => {
+      acc[file.op] = (acc[file.op] ?? 0) + 1;
+      return acc;
+    }, {});
+
+    let verifyResult: { passed: boolean; output: string; errorCount: number } | undefined;
+    if (verify && state.files.length > 0) {
+      const result = await sandbox.verify();
+      verifyResult = {
+        passed: result.passed,
+        output: result.output,
+        errorCount: result.errors.length,
+      };
+    }
+
+    return JSON.stringify({
+      generatedAt: new Date().toISOString(),
+      status: state.status,
+      shadowDir: state.shadowDir,
+      fileCount: state.files.length,
+      verifiedFiles: state.files.filter((file) => file.verified).length,
+      operations: ops,
+      verifyResult,
+      files: state.files.map((f) => ({
+        op: f.op,
+        original: f.original,
+        shadow: f.shadow,
+        verified: f.verified,
+      })),
+    }, null, 2);
   }
 
   // ── static helpers ────────────────────────────────────────────────────────────

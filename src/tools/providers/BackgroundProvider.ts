@@ -5,6 +5,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import { spawn, exec, ChildProcess } from 'child_process';
+import { ResolvedShell, resolveCommandShell } from './ShellResolver';
 import type { IToolProvider, ToolExecutionContext } from './IToolProvider';
 
 interface BgTask {
@@ -187,15 +188,15 @@ export class BackgroundProvider implements IToolProvider {
 }
 
 /** Internal helper: spawn a process and register it. Returns the JSON init message. */
-export function _spawnTask(command: string, description: string, cwd: string, wsRoot: string): string {
+export function _spawnTask(command: string, description: string, cwd: string, wsRoot: string, preResolvedShell?: ResolvedShell): string {
   const taskId    = `bg-${Date.now().toString(36)}-${++_seq}`;
   const outputDir = path.join(wsRoot, '.amiclaw', 'outputs');
   fs.mkdirSync(outputDir, { recursive: true });
   const outputPath = path.join(outputDir, `${taskId}.txt`);
   const stream     = fs.createWriteStream(outputPath, { flags: 'w' });
 
-  const isWin = process.platform === 'win32';
-  const proc  = spawn(isWin ? 'cmd' : 'sh', isWin ? ['/c', command] : ['-c', command], {
+  const shell = preResolvedShell ?? resolveCommandShell(command);
+  const proc  = spawn(shell.spawnFile, [...shell.spawnArgsPrefix, command], {
     cwd, stdio: ['ignore', 'pipe', 'pipe'],
   });
 

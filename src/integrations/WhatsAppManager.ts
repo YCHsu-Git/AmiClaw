@@ -1,14 +1,32 @@
 // Copyright (c) 2026 YCHsu. All rights reserved.
 // Licensed under the MIT License.
-// WhatsAppManager – extracted from OllamaChatPanel.
-// Owns all WhatsApp/Baileys state and message-handling logic.
+// WhatsAppManager – thin IPC client to the shared WA daemon (waDaemon.ts).
+//
+// Why: previously every AmiClaw window created its own Baileys socket against the same
+// saved credentials, so opening a second VS Code window kicked the first one off
+// WhatsApp Web (440 connectionReplaced) and any webview/extension-host reload dropped
+// the connection entirely. Now exactly one background daemon process (spawned lazily,
+// shared by all windows via a local named pipe / unix socket keyed off globalStorage
+// path) owns the single Baileys socket. Windows are just clients: the first to connect
+// becomes "primary" (only it auto-triggers the Agent on incoming messages / auto-replies,
+// so replies aren't duplicated); if it disconnects, the next connected window is promoted.
+// Any window can still call whatsapp_send etc. regardless of primary status.
 
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
+import * as net from 'net';
+import * as cp from 'child_process';
 import * as http from 'http';
 import * as https from 'https';
 import { URL } from 'url';
+import {
+  getWaPipePath, NdjsonReader, writeMessage,
+  WaCommand, WaRequest, WaWireMessage, WaResult, WaStatusResult, WaTextResult,
+} from './waIpc';
+import { discoverCopilotModels } from '../providers/OpenAICompatClient';
+
+function delay(ms: number): Promise<void> { return new Promise(resolve => setTimeout(resolve, ms)); }
 
 // ── Callbacks contract ────────────────────────────────────────────────────────
 
@@ -30,11 +48,6 @@ export interface WhatsAppManagerCallbacks {
 // ── WhatsAppManager ───────────────────────────────────────────────────────────
 
 export class WhatsAppManager {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private _waSock: any = null;
-  private _waConnected = false;
-  private _waConnecting = false;
-  private _waPendingQr: ((result: string) => void) | null = null;
   /** WhatsApp 觸發 Agent 時為 true，requestPermission 自動允許（read/write/run），無需 UI 點擊 */
   private _waAgentMode = false;
   /** /model 指令切換的 WA Agent model（記憶體內，優先於設定檔） */
@@ -43,237 +56,185 @@ export class WhatsAppManager {
   private _waBusyRepliedAt = 0;
   /** extension 主動發出的訊息文字集合：收到 fromMe echo 時略過，避免自觸 Agent */
   private _waSentTexts = new Set<string>();
-  /** WhatsApp 連線建立的時間（ms），用於過濾連線前的歷史同步訊息 */
-  private _waConnectedAt = 0;
-  /** 連續收到 440 connectionReplaced 的次數；超過 1 次即放棄重連 */
-  private _wa440RetryCount = 0;
-  /** 最後一個可回覆的 sendJid，用於主動推送通知（心跳 / Agent 完成） */
+  /** 最後一個可回覆的 sendJid（daemon 也會獨立追蹤供 notifyOwner 使用，這裡供本地回覆用） */
   private _lastActiveSendJid = '';
-  /** 所有已知職天對話之記錄，供 whatsapp_list_chats 使用 */
+  /** 所有已知聊天對話之記錄，供 whatsapp_list_chats 使用 */
   private _chatList = new Map<string, { jid: string; phone: string; name: string; lastMsg: string; lastTs: number; msgCount: number }>();
+
+  // ── Daemon IPC state ──────────────────────────────────────────────────────
+  private _ipcSocket: net.Socket | null = null;
+  private readonly _pendingRequests = new Map<number, { resolve: (r: WaResult) => void; reject: (e: Error) => void }>();
+  private _nextReqId = 1;
+  private _daemonConnected = false;
+  private _daemonConnecting = false;
+  private _daemonPhone = '';
+  /** true 表示此視窗是目前唯一負責自動觸發 Agent / 自動回覆的 primary client。 */
+  private _isPrimary = false;
+  private readonly _storageDir: string;
 
   constructor(
     private readonly _context: vscode.ExtensionContext,
     private readonly _cb: WhatsAppManagerCallbacks
-  ) {}
+  ) {
+    this._storageDir = this._context.globalStorageUri.fsPath;
+  }
 
   // ── Accessors ───────────────────────────────────────────────────────────────
 
   get agentMode(): boolean { return this._waAgentMode; }
   setAgentMode(value: boolean): void { this._waAgentMode = value; }
-  get connected(): boolean { return this._waConnected; }
-  get connecting(): boolean { return this._waConnecting; }
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  get sock(): any { return this._waSock; }
+  get connected(): boolean { return this._daemonConnected; }
+  get connecting(): boolean { return this._daemonConnecting; }
+
+  // ── Daemon IPC plumbing ───────────────────────────────────────────────────────
+
+  private _spawnDaemon(): void {
+    const daemonScript = path.join(this._context.extensionUri.fsPath, 'out', 'integrations', 'waDaemon.js');
+    if (!fs.existsSync(daemonScript)) { this._cb.log('WA daemon script not found (build out of date?): ' + daemonScript); return; }
+    try {
+      fs.mkdirSync(this._storageDir, { recursive: true });
+      const child = cp.spawn(process.execPath, [daemonScript, this._storageDir], {
+        detached: true,
+        stdio: 'ignore',
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      });
+      child.unref();
+      this._cb.log('WA daemon spawned, pid=' + child.pid);
+    } catch (e) { this._cb.log('WA daemon spawn error: ' + String(e)); }
+  }
+
+  private _connectPipe(pipePath: string, timeoutMs: number): Promise<net.Socket> {
+    return new Promise((resolve, reject) => {
+      const sock = net.connect(pipePath);
+      const timer = setTimeout(() => { sock.destroy(); reject(new Error('connect timeout')); }, timeoutMs);
+      sock.once('connect', () => { clearTimeout(timer); resolve(sock); });
+      sock.once('error', e => { clearTimeout(timer); reject(e); });
+    });
+  }
+
+  private async _ensureIpc(): Promise<net.Socket> {
+    if (this._ipcSocket && !this._ipcSocket.destroyed) return this._ipcSocket;
+    const pipePath = getWaPipePath(this._storageDir);
+    try {
+      const sock = await this._connectPipe(pipePath, 700);
+      this._bindSocket(sock);
+      return sock;
+    } catch { /* no daemon running yet, spawn one below */ }
+    this._spawnDaemon();
+    for (let i = 0; i < 10; i++) {
+      await delay(400);
+      try {
+        const sock = await this._connectPipe(pipePath, 1000);
+        this._bindSocket(sock);
+        return sock;
+      } catch { /* keep retrying while daemon boots */ }
+    }
+    throw new Error('無法啟動 WhatsApp 背景服務 (daemon)');
+  }
+
+  private _bindSocket(sock: net.Socket): void {
+    this._ipcSocket = sock;
+    const reader = new NdjsonReader<WaWireMessage>();
+    sock.on('data', chunk => reader.feed(chunk, msg => this._onWireMessage(msg)));
+    sock.on('close', () => {
+      if (this._ipcSocket === sock) this._ipcSocket = null;
+      this._isPrimary = false;
+      if (this._daemonConnected || this._daemonConnecting) {
+        this._daemonConnected = false;
+        this._daemonConnecting = false;
+        this._cb.postToWebview({ type: 'waDisconnected' });
+      }
+      for (const [, p] of this._pendingRequests) p.reject(new Error('daemon 連線中斷'));
+      this._pendingRequests.clear();
+    });
+    sock.on('error', () => { /* surfaced via close */ });
+  }
+
+  private async _rpc(cmd: WaCommand, timeoutMs = 15_000): Promise<WaResult> {
+    const sock = await this._ensureIpc();
+    const id = this._nextReqId++;
+    return new Promise<WaResult>((resolve, reject) => {
+      const timer = setTimeout(() => { this._pendingRequests.delete(id); reject(new Error('daemon 逾時無回應')); }, timeoutMs);
+      this._pendingRequests.set(id, {
+        resolve: r => { clearTimeout(timer); resolve(r); },
+        reject: e => { clearTimeout(timer); reject(e); },
+      });
+      writeMessage(sock, { ...cmd, id } as WaRequest);
+    });
+  }
+
+  private _onWireMessage(msg: WaWireMessage): void {
+    if ('id' in msg) {
+      const pending = this._pendingRequests.get(msg.id);
+      if (!pending) return;
+      this._pendingRequests.delete(msg.id);
+      if (msg.ok) pending.resolve(msg.result); else pending.reject(new Error(msg.error));
+      return;
+    }
+    switch (msg.event) {
+      case 'primary':
+        this._isPrimary = msg.value;
+        this._cb.log(`WA: this window is ${msg.value ? '' : 'NOT '}primary`);
+        break;
+      case 'status':
+        this._daemonConnected = msg.connected;
+        this._daemonConnecting = msg.connecting;
+        this._daemonPhone = msg.phone;
+        if (msg.connected) {
+          if (msg.phone) void this._context.globalState.update('amiAiClaw.waPhone', msg.phone);
+          this._cb.postToWebview({ type: 'waConnected', phone: msg.phone ? '+' + msg.phone : '' });
+        } else if (!msg.connecting) {
+          this._cb.postToWebview({ type: 'waDisconnected' });
+        }
+        break;
+      case 'qr':
+        this._cb.postToWebview({ type: 'waQrCode', imgDataUrl: msg.imgDataUrl, statusMsg: msg.statusMsg });
+        break;
+      case 'rawMessage':
+        this.handleIncoming(msg.msg).catch(e => this._cb.log('WA handleIncoming error: ' + String(e)));
+        break;
+      case 'log':
+        this._cb.log('[waDaemon] ' + msg.msg);
+        break;
+    }
+  }
+
+  /** 透過 daemon 送出文字訊息，並登記到 _waSentTexts 避免收到自己的 echo 又觸發一次。 */
+  private async _sendText(jid: string, text: string): Promise<void> {
+    this._waSentTexts.add(text);
+    setTimeout(() => { this._waSentTexts.delete(text); }, 30_000);
+    try { await this._rpc({ cmd: 'send', jid, text }); } catch (e) { this._cb.log('WA send error: ' + String(e)); }
+  }
 
   // ── Public API ──────────────────────────────────────────────────────────────
 
-  /** 中斷 WhatsApp Web (Baileys) 連線，清除狀態並通知 webview。*/
+  /** 中斷 WhatsApp Web (Baileys) 連線（透過 daemon），清除狀態並通知 webview。*/
   async disconnect(): Promise<void> {
-    const sock = this._waSock;
-    this._waSock = null;
-    this._waConnected = false;
-    this._waConnecting = false;
-    if (this._waPendingQr) {
-      this._waPendingQr('連線已取消');
-      this._waPendingQr = null;
-    }
-    if (sock) {
-      try { await sock.logout(); } catch { /* ignore */ }
-      try { sock.end(undefined); } catch { /* ignore */ }
-    }
+    try { await this._rpc({ cmd: 'disconnect' }); } catch (e) { this._cb.log('WA disconnect error: ' + String(e)); }
+    this._daemonConnected = false;
+    this._daemonConnecting = false;
     this._cb.postToWebview({ type: 'waDisconnected' });
   }
 
   /**
-   * 若 globalStorage 裡有 wa-auth/creds.json，嘗試靜默重連 WhatsApp（不顯示 QR 面板）。
-   * 適用於 extension 重新啟動後自動恢復連線。
-   * 若憑證已失效（QR 需重新掃描），會靜默放棄，等使用者手動呼叫 whatsapp_connect。
+   * 確保 WA daemon 已啟動並連上（daemon 自己會在啟動時，若偵測到已儲存的 creds.json，
+   * 自動嘗試靜默重連；不需要 UI 顯示 QR）。由 extension 啟動時呼叫一次即可。
    */
   async tryAutoReconnect(): Promise<void> {
-    const waAuthDir = path.join(this._context.globalStorageUri.fsPath, 'wa-auth');
-    const credsFile = path.join(waAuthDir, 'creds.json');
-    if (!fs.existsSync(credsFile)) { this._cb.log('WA auto-reconnect: no saved creds, skipping'); return; }
-    if (this._waConnected || this._waConnecting) { this._cb.log('WA auto-reconnect: already connected/connecting, skipping'); return; }
-    this._cb.log('WA auto-reconnect: found saved creds, attempting silent reconnect...');
-    this._waConnecting = true;
-
-    let baileysPkgJsonPath: string;
     try {
-      baileysPkgJsonPath = require.resolve('@whiskeysockets/baileys/package.json');
-    } catch {
-      this._cb.log('WA auto-reconnect: Baileys not found, skipping');
-      this._waConnecting = false;
-      return;
-    }
-
-    try {
-      const baileysPkg = JSON.parse(fs.readFileSync(baileysPkgJsonPath, 'utf-8')) as {
-        exports?: Record<string, Record<string, string> | string>;
-        main?: string;
-      };
-      const baileysPkgDir = path.dirname(baileysPkgJsonPath);
-      const exportsEntry = baileysPkg.exports?.['.'];
-      const esmRelPath = (typeof exportsEntry === 'object'
-        ? exportsEntry['import'] ?? exportsEntry['default']
-        : exportsEntry) ?? baileysPkg.main ?? 'lib/index.js';
-      const baileyAbsPath = path.resolve(baileysPkgDir, esmRelPath);
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const baileyUrl = (require('url') as typeof import('url')).pathToFileURL(baileyAbsPath).href;
-      // eslint-disable-next-line no-new-func
-      const esmImport = new Function('u', 'return import(u)') as (u: string) => Promise<unknown>;
-      esmImport(baileyUrl).then(async Baileys => {
-        try {
-          const makeWASocket = (Baileys as Record<string, unknown>)['makeWASocket'] as (opts: Record<string, unknown>) => Record<string, unknown>;
-          const useMultiFileAuthState = (Baileys as Record<string, unknown>)['useMultiFileAuthState'] as (dir: string) => Promise<{ state: unknown; saveCreds: () => void }>;
-          const DisconnectReason = (Baileys as Record<string, unknown>)['DisconnectReason'] as Record<string, number>;
-          const fetchLatestBaileysVersion = (Baileys as Record<string, unknown>)['fetchLatestBaileysVersion'] as () => Promise<{ version: [number, number, number]; isLatest: boolean }>;
-          const BrowsersHelper = (Baileys as Record<string, unknown>)['Browsers'] as Record<string, (s: string) => [string, string, string]> | undefined;
-          const DEFAULT_CFG = (Baileys as Record<string, unknown>)['DEFAULT_CONNECTION_CONFIG'] as { version?: [number, number, number] } | undefined;
-
-          const { state, saveCreds } = await useMultiFileAuthState(waAuthDir);
-          const defaultVersion: [number, number, number] = DEFAULT_CFG?.version ?? [2, 3000, 1023223821];
-          let waVersion: [number, number, number] = defaultVersion;
-          try {
-            const r = await fetchLatestBaileysVersion();
-            waVersion = r.version;
-          } catch { /* use Baileys default */ }
-
-          const noopLogger = { info: ()=>{}, debug: ()=>{}, trace: ()=>{}, warn: ()=>{}, error: ()=>{}, fatal: ()=>{}, silent: ()=>{}, level: 'silent', child: () => noopLogger };
-          const browserInfo = BrowsersHelper?.appropriate?.('Chrome') ?? BrowsersHelper?.ubuntu?.('Chrome') ?? ['Ubuntu', 'Chrome', '22.0.0'];
-
-          const startSock = async () => {
-            const sock = makeWASocket({
-              auth: state as Record<string, unknown>,
-              version: waVersion,
-              browser: browserInfo,
-              printQRInTerminal: false,
-              logger: noopLogger,
-              connectTimeoutMs: 60_000,
-            });
-            this._waSock = sock;
-            const sockEv = (sock as Record<string, unknown>)['ev'] as { on(event: string, handler: (...a: unknown[]) => void): void };
-
-            sockEv.on('connection.update', async (...evArgs: unknown[]) => {
-              const update = evArgs[0] as Record<string, unknown>;
-              const { connection, lastDisconnect, qr } = update as { connection?: string; lastDisconnect?: { error?: { output?: { statusCode?: number } } }; qr?: string };
-              this._cb.log('WA auto-reconnect update: connection=' + connection + ' qr=' + (qr ? 'yes' : 'no'));
-              if (qr) {
-                // 有 QR 表示憑證已失效，靜默放棄（使用者需手動呼叫 whatsapp_connect）
-                this._cb.log('WA auto-reconnect: QR needed, credentials expired, aborting silent reconnect');
-                this._waSock = null;
-                this._waConnecting = false;
-                try { (sock as Record<string, (...a: unknown[]) => unknown>)?.end?.(undefined); } catch { /* ignore */ }
-                return;
-              }
-              if (connection === 'open') {
-                this._waConnected = true;
-                this._waConnectedAt = Date.now();
-                this._wa440RetryCount = 0;  // 連線成功，重置計數器
-                this._waConnecting = false;
-                try {
-                  const creds = (sock as Record<string, unknown>)['authState'] as Record<string, unknown> | undefined;
-                  const meObj = ((creds?.['creds'] as Record<string, unknown> | undefined)?.['me']) as Record<string, unknown> | undefined;
-                  const meId: string = String(meObj?.['id'] ?? '') || '';
-                  const myPhone = meId.replace(/:.*/, '').replace(/@.*/, '');
-                  if (myPhone) {
-                    await this._context.globalState.update('amiAiClaw.waPhone', myPhone);
-                    this._cb.log('WA auto-reconnect: connected! phone=+' + myPhone);
-                  }
-                  const savedPhone = this._context.globalState.get<string>('amiAiClaw.waPhone', '');
-                  this._cb.postToWebview({ type: 'waConnected', phone: savedPhone ? '+' + savedPhone : '' });
-                } catch {
-                  this._cb.postToWebview({ type: 'waConnected', phone: '' });
-                }
-              }
-              if (connection === 'close') {
-                const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
-                this._cb.log('WA auto-reconnect close: code=' + statusCode);
-                if (statusCode === 515) {
-                  this._waSock = null;
-                  this._waConnected = false;
-                  setTimeout(() => { startSock().catch(e2 => this._cb.log('WA auto-reconnect restart err: ' + String(e2))); }, 500);
-                  return;
-                }
-                // 440 = connectionReplaced — 同一帳號在另一處開啟了 WA Web，等 30s 後重連
-                if (statusCode === 440) {
-                  this._wa440RetryCount++;
-                  this._cb.log(`WA auto-reconnect: connectionReplaced (440), retryCount=${this._wa440RetryCount}`);
-                  this._waSock = null;
-                  this._waConnected = false;
-                  this._waConnecting = false;
-                  this._cb.postToWebview({ type: 'waDisconnected' });
-                  if (this._wa440RetryCount <= 1) {
-                    // 第一次被踢：等 30s 後試一次（對方 tab 可能已關閉）
-                    this._cb.log('WA auto-reconnect: will retry once in 30s...');
-                    setTimeout(() => {
-                      if (!this._waConnected && !this._waConnecting) {
-                        this._waConnecting = true;
-                        startSock().catch(e2 => { this._waConnecting = false; this._cb.log('WA auto-reconnect 440-retry err: ' + String(e2)); });
-                      }
-                    }, 30_000);
-                  } else {
-                    // 重試也被踢：對方 session 仍存活，放棄不出跨註釋放
-                    this._cb.log('WA auto-reconnect: another session still active, giving up to avoid loop (440x' + this._wa440RetryCount + ')');
-                  }
-                  return;
-                }
-                this._waSock = null;
-                this._waConnected = false;
-                this._waConnecting = false;
-                if (statusCode === DisconnectReason.loggedOut) {
-                  try { fs.rmSync(waAuthDir, { recursive: true, force: true }); } catch { /* ignore */ }
-                }
-                this._cb.postToWebview({ type: 'waDisconnected' });
-              }
-            });
-
-            sockEv.on('creds.update', saveCreds as (...a: unknown[]) => void);
-
-            sockEv.on('messages.upsert', async (...evArgs: unknown[]) => {
-              const upsert = evArgs[0] as { messages: Record<string, unknown>[]; type: string };
-              this._cb.log(`WA upsert [auto-reconnect] type=${upsert.type} count=${upsert.messages?.length}`);
-              for (const msg of upsert.messages) {
-                const k = msg['key'] as Record<string,unknown> | undefined;
-                const fromMe = !!(k?.['fromMe']);
-                const remoteJid = String(k?.['remoteJid'] ?? '');
-                this._cb.log(`WA msg: fromMe=${fromMe} jid=${remoteJid} type=${upsert.type}`);
-                if (upsert.type !== 'notify' && !fromMe) { continue; }
-                this.handleIncoming(msg).catch(e => this._cb.log('WA handleIncoming error: ' + String(e)));
-              }
-            });
-          };
-
-          await startSock();
-          // 60 秒靜默重連逾時（若憑證有效應在 20s 內完成）
-          setTimeout(() => {
-            if (this._waConnecting) {
-              this._cb.log('WA auto-reconnect: timed out (60s)');
-              try { (this._waSock as Record<string, (...a: unknown[]) => unknown>)?.end?.(undefined); } catch { /* ignore */ }
-              this._waSock = null;
-              this._waConnecting = false;
-            }
-          }, 60_000);
-        } catch (e) {
-          this._waConnecting = false;
-          this._cb.log('WA auto-reconnect inner error: ' + String(e));
-        }
-      }).catch(e => {
-        this._waConnecting = false;
-        this._cb.log('WA auto-reconnect Baileys load error: ' + String(e));
-      });
+      await this._ensureIpc();
+      this._cb.log('WA: connected to daemon (silent reconnect, if any, is handled by the daemon)');
     } catch (e) {
-      this._waConnecting = false;
-      this._cb.log('WA auto-reconnect outer error: ' + String(e));
+      this._cb.log('WA auto-reconnect: failed to reach daemon: ' + String(e));
     }
   }
 
   /**
-   * 處理 WhatsApp 收到的訊息：顯示在聊天視窗，並自動送入 Agent 執行。
-   * 由 messages.upsert 事件觸發（兩個 socket：whatsapp_connect 和 tryAutoReconnect 共用）。
+   * 處理 WhatsApp 收到的訊息：顯示在聊天視窗，並（若本視窗為 primary）自動送入 Agent 執行。
+   * 由 daemon 的 'rawMessage' push event 觸發（所有已連線視窗都會收到，用於同步顯示）。
    */
   async handleIncoming(msg: Record<string, unknown>): Promise<void> {
-    if (this._cb.isDisposed()) { return; } // panel 已關閉，跳過（WA socket 仍在運行）
+    if (this._cb.isDisposed()) { return; } // panel 已關閉，跳過（daemon 仍在運行）
     const msgKey = msg['key'] as Record<string, unknown>;
     const fromMe = !!(msg['key'] && msgKey['fromMe']);
     const remoteJid = String(msgKey['remoteJid'] ?? '');
@@ -281,23 +242,9 @@ export class WhatsAppManager {
     this._cb.log(`WA _handleWaIncoming: fromMe=${fromMe} jid=${remoteJid}`);
     // fromMe=true 表示自己送出的訊息；但若 remoteJid 是自己的號碼（Note to self），仍允許觸發 Agent
     if (fromMe) {
-      let myPhone = this._context.globalState.get<string>('amiAiClaw.waPhone', '');
+      const myPhone = this._daemonPhone || this._context.globalState.get<string>('amiAiClaw.waPhone', '');
       // remoteJid 可能含設備號 :N（如 886919327569:5@s.whatsapp.net），需一併去除
       const remotePhone = remoteJid.replace(/@.+/, '').replace(/:.*/, '');
-      // 若 waPhone 尚未儲存（auto-reconnect 在 debug log 開啟前完成），嘗試從 socket 讀取
-      if (!myPhone && this._waSock) {
-        try {
-          const creds = (this._waSock as Record<string, unknown>)['authState'] as Record<string, unknown> | undefined;
-          const meObj = ((creds?.['creds'] as Record<string, unknown> | undefined)?.['me']) as Record<string, unknown> | undefined;
-          const meId = String(meObj?.['id'] ?? '');
-          myPhone = meId.replace(/:.*/, '').replace(/@.*/, '');
-          if (myPhone) {
-            void this._context.globalState.update('amiAiClaw.waPhone', myPhone);
-            this._cb.log(`WA _handleWaIncoming: recovered waPhone=${myPhone}`);
-          }
-        } catch { /* ignore */ }
-      }
-      this._cb.log(`WA _handleWaIncoming: myPhone=${myPhone} remotePhone=${remotePhone}`);
       // @lid 是 WhatsApp LID 格式（隱私保護的混淆 ID），fromMe=true 時必然是自己的設備，直接放行
       const isLid = remoteJid.endsWith('@lid');
       if (!isLid && (!myPhone || remotePhone !== myPhone)) { return; } // 發給別人的訊息：忽略
@@ -327,32 +274,17 @@ export class WhatsAppManager {
     this._cb.log(`WA _handleWaIncoming: text="${text.slice(0,50)}" msgKeys=${Object.keys(msgContent).join(',')}`);
     if (!text.trim()) { return; } // 非文字訊息（語音、貼圖等）忽略
 
-    // 過濾連線建立前的歷史同步訊息（type=append 歷史同步）：只處理連線後到達的訊息
-    const msgTs = Number(msg['messageTimestamp'] ?? 0) * 1000; // Baileys 時間戳是秒數
-    if (msgTs > 0 && this._waConnectedAt > 0 && msgTs < this._waConnectedAt - 3000) {
-      this._cb.log(`WA _handleWaIncoming: skipping pre-connection message ts=${new Date(msgTs).toISOString()}`);
-      return;
-    }
-
     // 若是 extension 自己送出訊息的 echo（fromMe=true），略過不處理
     if (fromMe && this._waSentTexts.has(text)) {
       this._cb.log('WA _handleWaIncoming: skipping self-sent echo');
       return;
     }
 
-    // ── /module 內建指令（優先於 Agent，白名單前處理）──────────────────────
-    const trimmed = text.trim();
-    if (/^\/(?:module|model|llm)\b/i.test(trimmed)) {
-      await this.handleModuleCommand(trimmed, msg);
-      return;
-    }
-    // ──────────────────────────────────────────────────────────────────────
-
     // @lid 是 WhatsApp 隱私混淆 ID，fromMe=true 時必然是自己，senderPhone 改用已知的 myPhone
     const isLidJid = remoteJid.endsWith('@lid');
     // 去除 remoteJid 中的設備號 :N（如 886919327569:5@s.whatsapp.net → 886919327569）
     const rawSenderPhone = remoteJid.replace(/@.+/, '').replace(/:.*/, '');
-    const ownPhone = this._context.globalState.get<string>('amiAiClaw.waPhone', '');
+    const ownPhone = this._daemonPhone || this._context.globalState.get<string>('amiAiClaw.waPhone', '');
     const senderPhone = (fromMe && isLidJid)
       ? (ownPhone || rawSenderPhone)
       : rawSenderPhone;
@@ -361,9 +293,9 @@ export class WhatsAppManager {
     const pushName = String(msg['pushName'] ?? '');
     const displaySender = pushName ? `${pushName} (+${senderPhone})` : `+${senderPhone}`;
     this._cb.log(`WA incoming from ${displaySender}${fromMe ? ' [note-to-self]' : ''}: ${text} (sendJid=${sendJid})`);
-    // 記住最後可回覆的 JID，供 notifyOwner 主動推送使用
+    // 記住最後可回覆的 JID，供本地回覆使用（daemon 端另有獨立追蹤供 notifyOwner 使用）
     if (sendJid) this._lastActiveSendJid = sendJid;
-    // 更新職天對話清單
+    // 更新聊天對話清單（所有視窗都同步顯示，不論是否為 primary）
     const chatKey = sendJid || remoteJid;
     if (chatKey) {
       const existing = this._chatList.get(chatKey);
@@ -377,6 +309,21 @@ export class WhatsAppManager {
     }
     // 在聊天視窗顯示收到的訊息（panel 可能已關閉，try-catch 防止拋出）
     try { this._cb.postToWebview({ type: 'waIncoming', sender: displaySender, text, remoteJid }); } catch { /* disposed */ }
+
+    // ── 只有 primary 視窗負責自動回覆 / 自動觸發 Agent，避免多視窗重複回覆 ──────
+    if (!this._isPrimary) {
+      this._cb.log('WA incoming: not primary window, skipping auto-reply/agent-trigger');
+      return;
+    }
+
+    // ── /module 內建指令（優先於 Agent，白名單前處理）──────────────────────
+    const trimmed = text.trim();
+    if (/^\/(?:module|model|llm)\b/i.test(trimmed)) {
+      await this.handleModuleCommand(trimmed, msg);
+      return;
+    }
+    // ──────────────────────────────────────────────────────────────────────
+
     // 白名單過濾：fromMe+@lid 必然是本人，直接放行；其他號碼需比對白名單
     const pcfg = vscode.workspace.getConfiguration('amiAiClaw');
     const allowedSenders = pcfg.get<string[]>('waAgentAllowedSenders', []);
@@ -392,15 +339,7 @@ export class WhatsAppManager {
       const now = Date.now();
       if (!fromMe && now - this._waBusyRepliedAt > 60_000) {
         this._waBusyRepliedAt = now;
-        try {
-          if (this._waSock && sendJid) {
-            const busyText = '[AmiClaw] ⏳ 我目前正在處理另一個任務，請稍候再試。';
-            this._waSentTexts.add(busyText);
-            setTimeout(() => { this._waSentTexts.delete(busyText); }, 30_000);
-            await (this._waSock as Record<string, (j: string, m: Record<string, unknown>) => Promise<void>>)
-              .sendMessage(sendJid, { text: busyText });
-          }
-        } catch (e) { this._cb.log('WA busy-reply error: ' + String(e)); }
+        if (sendJid) await this._sendText(sendJid, '[AmiClaw] ⏳ 我目前正在處理另一個任務，請稍候再試。');
       }
       return;
     }
@@ -408,22 +347,14 @@ export class WhatsAppManager {
     const waAgentModel = this._waModelOverride || pcfg.get<string>('waAgentModel', '') || pcfg.get<string>('model') || '';
     this._cb.log(`WA incoming: using model="${waAgentModel}"`);
     // 先回傳「正在思考」提示，讓對方知道已收到指令
-    try {
-      if (this._waSock && sendJid) {
-        const thinkingText = '[AmiClaw] 🤔 收到指令，正在處理中…';
-        this._waSentTexts.add(thinkingText);
-        setTimeout(() => { this._waSentTexts.delete(thinkingText); }, 30_000);
-        await (this._waSock as Record<string, (j: string, m: Record<string, unknown>) => Promise<void>>)
-          .sendMessage(sendJid, { text: thinkingText });
-      }
-    } catch (e) { this._cb.log('WA thinking-reply error: ' + String(e)); }
+    if (sendJid) await this._sendText(sendJid, '[AmiClaw] 🤔 收到指令，正在處理中…');
     const agentPrompt = `[WhatsApp 指令，來自 ${displaySender}]\n${text}\n\n請處理此指令，完成後給出精簡清晰的結果調。結果將自動回傳給 ${displaySender}。`;
     // waTriggered=true：工具執行時自動允許（不等待 UI 點擊）
     this._cb.onAgentTrigger(agentPrompt, waAgentModel).catch(e => this._cb.log('WA agent error: ' + String(e)));
   }
 
   /**
-   * 處理 WhatsApp /module 內建指令（不走 Agent，直接同步回覆）。
+   * 處理 WhatsApp /module 內建指令（不走 Agent，直接同步回覆）。只會在 primary 視窗執行。
    * 支援：
    *   /module list              → 列出所有可用 Ollama + Copilot 模型（帶編號）
    *   /module <N>               → 切換 waAgentModel 為第 N 個模型
@@ -438,21 +369,13 @@ export class WhatsAppManager {
     const msgKey = msg['key'] as Record<string, unknown> | undefined;
     let replyJid = String(msgKey?.['remoteJid'] ?? '');
     if (replyJid.endsWith('@lid')) {
-      const ownPhone = this._context.globalState.get<string>('amiAiClaw.waPhone', '');
+      const ownPhone = this._daemonPhone || this._context.globalState.get<string>('amiAiClaw.waPhone', '');
       if (ownPhone) replyJid = `${ownPhone}@s.whatsapp.net`;
     }
     this._cb.log(`WA /module replyJid: ${replyJid}`);
     const send = async (body: string) => {
       const prefixed = body.startsWith('[AmiClaw]') ? body : `[AmiClaw] ${body}`;
-      try {
-        if (this._waSock && replyJid) {
-          this._waSentTexts.add(prefixed);
-          setTimeout(() => { this._waSentTexts.delete(prefixed); }, 30_000);
-          await (this._waSock as Record<string, (j: string, m: Record<string, unknown>) => Promise<void>>)
-            .sendMessage(replyJid, { text: prefixed });
-          this._cb.log(`WA /module sent OK (${prefixed.length} chars) -> ${replyJid}`);
-        }
-      } catch (e) { this._cb.log(`WA /module reply error: ${String(e)}`); }
+      if (replyJid) await this._sendText(replyJid, prefixed);
     };
 
     // 建立完整模型清單（Ollama + Copilot）— Ollama URLs 並行查詢
@@ -470,17 +393,10 @@ export class WhatsAppManager {
           }
         }
       }
-      try {
-        const lms = await vscode.lm.selectChatModels({ vendor: 'copilot' });
-        const seen = new Set<string>();
-        for (const m of lms) {
-          if (!seen.has(m.id)) {
-            seen.add(m.id);
-            const name = (m.name || m.family).replace(/\s+\d+x\b|\s+x\d+\b/gi, '').trim();
-            list.push({ id: `copilot::${m.id}`, label: `[Copilot] ${name}` });
-          }
-        }
-      } catch { /* Copilot not available */ }
+      const copilotModels = await discoverCopilotModels();
+      for (const m of copilotModels) {
+        list.push({ id: `copilot::${m.id}`, label: `[Copilot] ${m.name}` });
+      }
       this._cb.log(`WA /module buildModuleList: ${list.length} models total`);
       return list;
     };
@@ -543,16 +459,11 @@ export class WhatsAppManager {
 
   /**
    * 主動推送文字訊息給最後聯絡的 WA 對象（心跳回報 / Agent 完成通知）。
+   * 交由 daemon 處理（daemon 獨立追蹤 lastActiveSendJid，不論由哪個視窗呼叫都能送達）。
    * 若未連線或無 sendJid 紀錄則靜默忽略。
    */
   notifyOwner(text: string): void {
-    if (!this._waSock || !this._waConnected || !this._lastActiveSendJid) return;
-    this._waSentTexts.add(text);
-    setTimeout(() => { this._waSentTexts.delete(text); }, 30_000);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (this._waSock as any).sendMessage(this._lastActiveSendJid, { text }).catch((e: unknown) => {
-      this._cb.log('WA notifyOwner error: ' + String(e));
-    });
+    this._rpc({ cmd: 'notifyOwner', text }, 8000).catch(e => this._cb.log('WA notifyOwner error: ' + String(e)));
   }
 
   /**
@@ -563,296 +474,59 @@ export class WhatsAppManager {
     switch (name) {
 
       case 'whatsapp_connect': {
-        if (this._waConnecting) return '⏳ WhatsApp Web 正在連線中，請等待 QR Code 顯示後掃描';
-        // 若 auto-reconnect 已成功建立有效連線，直接回報狀態
-        if (this._waConnected && this._waSock) {
-          const savedPhone = this._context.globalState.get<string>('amiAiClaw.waPhone', '');
-          return `✅ WhatsApp Web 已連線${savedPhone ? '，號碼：+' + savedPhone : ''}（session 仍有效，無需重新掃描 QR）`;
+        const force = (args.force as boolean) === true;
+        try {
+          const st = await this._rpc({ cmd: 'status' }) as WaStatusResult;
+          if (st.connecting) return '⏳ WhatsApp Web 正在連線中，請等待 QR Code 顯示後掃描';
+          if (st.connected) return `✅ WhatsApp Web 已連線${st.phone ? '，號碼：+' + st.phone : ''}（session 仍有效，無需重新掃描 QR）`;
+          const initMsg = (st.hasCreds && !force)
+            ? '⏳ 嘗試恢復已儲存的 WhatsApp session，請稍候…（若 session 仍有效則無需掃描 QR）'
+            : '⏳ 初始化中，請稍候…';
+          this._cb.postToWebview({ type: 'waQrCode', imgDataUrl: '', statusMsg: initMsg });
+          const r = await this._rpc({ cmd: 'connect', force }, 100_000) as WaTextResult;
+          return r.text;
+        } catch (e) {
+          this._cb.postToWebview({ type: 'waDisconnected' });
+          return '❌ 無法連線至 WhatsApp 背景服務：' + String(e) + '\n請確認套件已安裝並重新打包 .vsix';
         }
-        // 清理殭屍 socket（已斷線但未清除的情況）
-        if (this._waSock) {
-          const oldSock = this._waSock;
-          this._waSock = null;
-          this._waConnected = false;
-          try { (oldSock as Record<string, (...a: unknown[]) => unknown>)?.end?.(undefined); } catch { /* ignore */ }
-        }
-        this._waConnecting = true;
-        const waAuthDir = path.join(this._context.globalStorageUri.fsPath, 'wa-auth');
-        // force=true 才清 session；預設保留 creds，讓 Baileys 決定是否需要 QR
-        const waForce = (args.force as boolean) === true;
-        if (waForce) {
-          try { fs.rmSync(waAuthDir, { recursive: true, force: true }); } catch { /* ignore */ }
-        }
-        fs.mkdirSync(waAuthDir, { recursive: true });
-        const hasSavedSession = !waForce && fs.existsSync(path.join(waAuthDir, 'creds.json'));
-        // 顯示 QR 面板（loading 狀態）
-        const initMsg = hasSavedSession
-          ? '⏳ 嘗試恢復已儲存的 WhatsApp session，請稍候…（若 session 仍有效則無需掃描 QR）'
-          : '⏳ 初始化中，請稍候…';
-        this._cb.postToWebview({ type: 'waQrCode', imgDataUrl: '', statusMsg: initMsg });
-        return new Promise<string>(resolve => {
-          this._waPendingQr = resolve;
-          // Baileys 是 ESM-only 套件，在 CJS 模組中需要使用原生 dynamic import 載入。
-          // 步驟：
-          //   1. require.resolve() 找到套件的 package.json（在 CJS 作用域，能正確解析 node_modules）
-          //   2. 讀取 package.json 取得 ESM entry (exports['.'].import 或 main)
-          //   3. 轉為 file:// URL 後用 new Function 包裝的 import() 載入
-          //      （new Function 讓 TypeScript 不把 import() 轉為 require()）
-          let baileysPkgJsonPath: string;
-          try {
-            baileysPkgJsonPath = require.resolve('@whiskeysockets/baileys/package.json');
-          } catch (e) {
-            const msg = '❌ 找不到 @whiskeysockets/baileys 套件。\n請在 D:\\Tools\\Ollama 目錄執行：\n  docker run --rm -v "%CD%:/workspace" -w /workspace node:20-slim sh -c "apt-get update -qq && apt-get install -y --no-install-recommends git > /dev/null 2>&1 && npm install"\n或重新打包安裝最新 .vsix';
-            if (this._waPendingQr) { this._waPendingQr(msg); this._waPendingQr = null; }
-            this._waConnecting = false;
-            this._cb.postToWebview({ type: 'waDisconnected' });
-            return;
-          }
-          try {
-            const baileysPkg = JSON.parse(fs.readFileSync(baileysPkgJsonPath, 'utf-8')) as {
-              exports?: Record<string, Record<string, string> | string>;
-              main?: string;
-            };
-            const baileysPkgDir = path.dirname(baileysPkgJsonPath);
-            const exportsEntry = baileysPkg.exports?.['.'];
-            const esmRelPath = (typeof exportsEntry === 'object'
-              ? exportsEntry['import'] ?? exportsEntry['default']
-              : exportsEntry) ?? baileysPkg.main ?? 'lib/index.js';
-            const baileyAbsPath = path.resolve(baileysPkgDir, esmRelPath);
-            // eslint-disable-next-line @typescript-eslint/no-var-requires
-            const baileyUrl = (require('url') as typeof import('url')).pathToFileURL(baileyAbsPath).href;
-            this._cb.log('WA: loading Baileys from ' + baileyUrl);
-            this._cb.postToWebview({ type: 'waQrCode', imgDataUrl: '', statusMsg: '⏳ 載入 Baileys 模組 (ESM) 中…' });
-            // eslint-disable-next-line no-new-func
-            const esmImport = new Function('u', 'return import(u)') as (u: string) => Promise<unknown>;
-            esmImport(baileyUrl).then(async Baileys => {
-            try {
-              const makeWASocket = (Baileys as Record<string, unknown>)['makeWASocket'] as (opts: Record<string, unknown>) => Record<string, unknown>;
-              const useMultiFileAuthState = (Baileys as Record<string, unknown>)['useMultiFileAuthState'] as (dir: string) => Promise<{ state: unknown; saveCreds: () => void }>;
-              const DisconnectReason = (Baileys as Record<string, unknown>)['DisconnectReason'] as Record<string, number>;
-              const fetchLatestBaileysVersion = (Baileys as Record<string, unknown>)['fetchLatestBaileysVersion'] as () => Promise<{ version: [number, number, number]; isLatest: boolean }>;
-              const BrowsersHelper = (Baileys as Record<string, unknown>)['Browsers'] as Record<string, (s: string) => [string, string, string]> | undefined;
-              const DEFAULT_CFG = (Baileys as Record<string, unknown>)['DEFAULT_CONNECTION_CONFIG'] as { version?: [number, number, number] } | undefined;
-              // eslint-disable-next-line @typescript-eslint/no-var-requires
-              const QRCode = require('qrcode') as { toDataURL: (text: string, opts?: Record<string, unknown>) => Promise<string> };
-              this._cb.log('WA: Baileys loaded OK, initializing auth state');
-              this._cb.postToWebview({ type: 'waQrCode', imgDataUrl: '', statusMsg: '⏳ 初始化 WhatsApp 認證狀態…' });
-              const { state, saveCreds } = await useMultiFileAuthState(waAuthDir);
-              this._cb.log('WA: auth state loaded, fetching WA version');
-              this._cb.postToWebview({ type: 'waQrCode', imgDataUrl: '', statusMsg: '⏳ 取得最新 WhatsApp Web 版本…' });
-              // 取得最新 WA Web 版本，避免 405 連線拒絕（舊版不相容）
-              const defaultVersion: [number, number, number] = DEFAULT_CFG?.version ?? [2, 3000, 1023223821];
-              let waVersion: [number, number, number] = defaultVersion;
-              try {
-                const r = await fetchLatestBaileysVersion();
-                waVersion = r.version;
-                this._cb.log('WA: fetched version ' + waVersion.join('.') + ' isLatest=' + r.isLatest);
-              } catch (e) {
-                this._cb.log('WA: fetchLatestBaileysVersion failed, using Baileys default ' + defaultVersion.join('.') + ': ' + String(e));
-              }
-              this._cb.log('WA: using version ' + waVersion.join('.'));
-              const noopLogger = { info: ()=>{}, debug: ()=>{}, trace: ()=>{}, warn: ()=>{}, error: ()=>{}, fatal: ()=>{}, silent: ()=>{}, level: 'silent', child: () => noopLogger };
-              const browserInfo = BrowsersHelper?.appropriate?.('Chrome') ?? BrowsersHelper?.ubuntu?.('Chrome') ?? ['Ubuntu', 'Chrome', '22.0.0'];
-
-              // 抽成 startSock，以便 515 restartRequired 時重新建立 socket
-              const startSock = async () => {
-                this._cb.postToWebview({ type: 'waQrCode', imgDataUrl: '', statusMsg: '⏳ 連接 WhatsApp 伺服器中，等待 QR 碼…' });
-                const sock = makeWASocket({
-                  auth: state as Record<string, unknown>,
-                  version: waVersion,
-                  browser: browserInfo,
-                  printQRInTerminal: false,
-                  logger: noopLogger,
-                  connectTimeoutMs: 60_000,
-                });
-                this._waSock = sock;
-                this._cb.log('WA: socket created, registering event handlers');
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                const sockEv = (sock as Record<string, unknown>)['ev'] as { on(event: string, handler: (...a: unknown[]) => void): void };
-                sockEv.on('connection.update', async (...evArgs: unknown[]) => {
-                  const update = evArgs[0] as Record<string, unknown>;
-                  const { connection, lastDisconnect, qr } = update as { connection?: string; lastDisconnect?: { error?: { output?: { statusCode?: number } } }; qr?: string };
-                  this._cb.log('WA connection.update: connection=' + connection + ' qr=' + (qr ? 'yes' : 'no'));
-                  if (qr) {
-                    try {
-                      const imgDataUrl = await QRCode.toDataURL(qr, { width: 256, margin: 2 });
-                      this._cb.postToWebview({ type: 'waQrCode', imgDataUrl });
-                    } catch (e) {
-                      const errMsg2 = '❌ QR Code 圖片產生失敗：' + String(e);
-                      this._cb.log('WA QR generate error: ' + String(e));
-                      if (this._waPendingQr) { this._waPendingQr(errMsg2); this._waPendingQr = null; }
-                    }
-                  }
-                  if (connection === 'open') {
-                    this._waConnected = true;
-                    this._waConnectedAt = Date.now();
-                    this._wa440RetryCount = 0;  // 連線成功，重置計數器
-                    this._waConnecting = false;
-                    // 取出自己的號碼並存到 globalState
-                    try {
-                      const creds = (sock as Record<string, unknown>)['authState'] as Record<string, unknown> | undefined;
-                      const meObj = ((creds?.['creds'] as Record<string, unknown> | undefined)?.['me']) as Record<string, unknown> | undefined;
-                      const meId: string = String(meObj?.['id'] ?? '') || '';
-                      const myPhone = meId.replace(/:.*/, '').replace(/@.*/, ''); // 去掉 :N@s.whatsapp.net
-                      if (myPhone) {
-                        await this._context.globalState.update('amiAiClaw.waPhone', myPhone);
-                        this._cb.log('WA: saved phone ' + myPhone);
-                        this._cb.postToWebview({ type: 'waConnected', phone: '+' + myPhone });
-                      } else {
-                        this._cb.postToWebview({ type: 'waConnected', phone: '' });
-                      }
-                    } catch {
-                      this._cb.postToWebview({ type: 'waConnected', phone: '' });
-                    }
-                    if (this._waPendingQr) {
-                      const savedPhone = this._context.globalState.get<string>('amiAiClaw.waPhone', '');
-                      this._waPendingQr('✅ WhatsApp Web 連線成功！' + (savedPhone ? '號碼：+' + savedPhone + '  ' : '') + '現在可以使用 whatsapp_send 發送訊息（無需 Access Token）');
-                      this._waPendingQr = null;
-                    }
-                  }
-                  if (connection === 'close') {
-                    const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
-                    const errMsg = (lastDisconnect?.error as { message?: string } | undefined)?.message ?? '';
-                    this._cb.log('WA: connection close code=' + statusCode + ' msg=' + errMsg);
-                    // 515 = restartRequired：重新建立 socket，不視為錯誤
-                    if (statusCode === 515) {
-                      this._cb.log('WA: restartRequired (515), restarting socket...');
-                      this._waSock = null;
-                      this._waConnected = false;
-                      setTimeout(() => { startSock().catch(e2 => this._cb.log('WA restart error: ' + String(e2))); }, 500);
-                      return;
-                    }
-                    // 440 = connectionReplaced — 同一帳號在別處開啟 WA Web，等 30s 自動重連
-                    if (statusCode === 440) {
-                      this._wa440RetryCount++;
-                      this._cb.log(`WA: connectionReplaced (440), retryCount=${this._wa440RetryCount}`);
-                      this._waSock = null;
-                      this._waConnected = false;
-                      this._waConnecting = false;
-                      this._cb.postToWebview({ type: 'waQrCode', imgDataUrl: '', statusMsg: `⚠️ WhatsApp 連線被其他裝置取代（440）${this._wa440RetryCount <= 1 ? '，30 秒後自動重連...' : '，對方 session 仍存活，停止重連。'}` });
-                      setTimeout(() => {
-                        this._cb.postToWebview({ type: 'waDisconnected' });
-                        if (this._wa440RetryCount <= 1 && !this._waConnected && !this._waConnecting && this._waSock === null) {
-                          this._cb.log('WA: retrying once after connectionReplaced...');
-                          this._waConnecting = true;
-                          startSock().catch(e2 => { this._waConnecting = false; this._cb.log('WA 440-retry error: ' + String(e2)); });
-                        } else if (this._wa440RetryCount > 1) {
-                          this._cb.log('WA: another session still active, giving up to avoid loop (440x' + this._wa440RetryCount + ')');
-                        }
-                      }, 30_000);
-                      return;
-                    }
-                    this._waSock = null;
-                    this._waConnected = false;
-                    this._waConnecting = false;
-                    if (statusCode === DisconnectReason.loggedOut) {
-                      // 已登出：刪除存檔的 auth 資料
-                      try { fs.rmSync(waAuthDir, { recursive: true, force: true }); } catch { /* ignore */ }
-                    }
-                    let closeMsg: string;
-                    if (statusCode === DisconnectReason.loggedOut) {
-                      closeMsg = '⚠️ 已登出 WhatsApp（帳號在其他裝置登出）';
-                    } else if (statusCode === 405) {
-                      closeMsg = `❌ WhatsApp 拒絕連線 (multideviceMismatch 405)\n請確認手機 WhatsApp 已開啟多裝置功能：\n設定 → 已連結的裝置 → 多裝置測試版${errMsg ? '\n錯誤：' + errMsg : ''}`;
-                    } else if (statusCode === 428) {
-                      closeMsg = `❌ 連線被關閉 (428 connectionClosed)${errMsg ? '\n' + errMsg : ''}`;
-                    } else if (statusCode === 500) {
-                      closeMsg = `❌ 連線會話錯誤 (500 badSession)，請重新呼叫 whatsapp_connect${errMsg ? '\n' + errMsg : ''}`;
-                    } else {
-                      closeMsg = `❌ 連線已中斷 (code: ${statusCode ?? 'unknown'})${errMsg ? '\n' + errMsg : ''}`;
-                    }
-                    // 在 QR modal 顯示錯誤（若 QR 還顯示中）
-                    this._cb.postToWebview({ type: 'waQrCode', imgDataUrl: '', statusMsg: closeMsg });
-                    // 2 秒後關閉 modal
-                    setTimeout(() => { this._cb.postToWebview({ type: 'waDisconnected' }); }, 2000);
-                    if (this._waPendingQr) {
-                      this._waPendingQr(closeMsg);
-                      this._waPendingQr = null;
-                    }
-                  }
-                });
-                sockEv.on('creds.update', saveCreds as (...a: unknown[]) => void);
-
-                // 接收訊息
-                sockEv.on('messages.upsert', async (...evArgs: unknown[]) => {
-                  const upsert = evArgs[0] as { messages: Record<string, unknown>[]; type: string };
-                  this._cb.log(`WA upsert [connect] type=${upsert.type} count=${upsert.messages?.length}`);
-                  for (const msg of upsert.messages) {
-                    const k = msg['key'] as Record<string,unknown> | undefined;
-                    const fromMe = !!(k?.['fromMe']);
-                    const remoteJid = String(k?.['remoteJid'] ?? '');
-                    this._cb.log(`WA msg: fromMe=${fromMe} jid=${remoteJid} type=${upsert.type}`);
-                    if (upsert.type !== 'notify' && !fromMe) { continue; }
-                    this.handleIncoming(msg).catch(e => this._cb.log('WA handleIncoming error: ' + String(e)));
-                  }
-                });
-              };
-
-              await startSock();
-              // 90 秒掃描逾時
-              setTimeout(() => {
-                if (this._waPendingQr) {
-                  this._cb.postToWebview({ type: 'waDisconnected' });
-                  try { (this._waSock as Record<string, (...a: unknown[]) => unknown>)?.end?.(undefined); } catch { /* ignore */ }
-                  this._waSock = null; this._waConnecting = false;
-                  this._waPendingQr('⏱ QR Code 掃描逾時（90 秒），請重新呼叫 whatsapp_connect');
-                  this._waPendingQr = null;
-                }
-              }, 90_000);
-            } catch (e) {
-              this._waConnecting = false;
-              const msg = '❌ 無法啟動 WhatsApp Web：' + String(e) + '\n請確認套件已安裝並重新打包 .vsix';
-              if (this._waPendingQr) { this._waPendingQr(msg); this._waPendingQr = null; } else resolve(msg);
-            }
-          }).catch(e => {
-            this._waConnecting = false;
-            const msg = '❌ 無法載入 Baileys 模組：' + String(e) + '\n請確認套件已安裝並重新打包 .vsix';
-            if (this._waPendingQr) { this._waPendingQr(msg); this._waPendingQr = null; } else resolve(msg);
-          });
-          } catch (outerErr) {
-            this._waConnecting = false;
-            const msg = '❌ 初始化 WhatsApp 失敗：' + String(outerErr);
-            if (this._waPendingQr) { this._waPendingQr(msg); this._waPendingQr = null; } else resolve(msg);
-            this._cb.postToWebview({ type: 'waDisconnected' });
-          }
-        });
       }
 
       case 'whatsapp_status': {
-        const waAuthDir2 = path.join(this._context.globalStorageUri.fsPath, 'wa-auth');
-        // 修正路徑檢查：優先檢查 creds.json（新版），相容舊版 wa-auth/creds.json
-        const hasCredsFile = fs.existsSync(path.join(waAuthDir2, 'creds.json')) ||
-                             fs.existsSync(path.join(waAuthDir2, 'wa-auth', 'creds.json'));
-        const savedPhone2 = this._context.globalState.get<string>('amiAiClaw.waPhone', '');
-        const apiToken = this._context.globalState.get<string>('amiAiClaw.waToken', '');
-
-        let statusIcon: string;
-        let statusText: string;
-        if (this._waConnected) {
-          statusIcon = '\u2705';
-          statusText = 'QR Code 模式 (已連線)';
-        } else if (hasCredsFile || apiToken) {
-          statusIcon = '\u2699\ufe0f';
-          statusText = 'Token API 模式 (已配置憑證)';
-        } else {
-          statusIcon = '\u274c';
-          statusText = '未連線 (無可用憑證)';
-        }
-
-        const lines = [
-          `\u{1F4CA} WhatsApp Status`,
-          `  \u{1F517} 連線狀態 : ${statusIcon} ${statusText}`,
-          `  \u{1F4BE} 憑證資訊 : ${(hasCredsFile || apiToken) ? '\u2705已儲存' : '\u274c無'}`,
-          `  \u{1F4DE} 電話號碼 : ${savedPhone2 || '(未設定)'}`,
-          `  \u{1F916} agent    : ${this._cb.isAgentRunning()}`,
-        ];
-        return lines.join('\n');
+        try {
+          const st = await this._rpc({ cmd: 'status' }) as WaStatusResult;
+          const apiToken = this._context.globalState.get<string>('amiAiClaw.waToken', '');
+          let statusIcon: string;
+          let statusText: string;
+          if (st.connected) {
+            statusIcon = '\u2705';
+            statusText = 'QR Code 模式 (已連線)';
+          } else if (st.hasCreds || apiToken) {
+            statusIcon = '\u2699\ufe0f';
+            statusText = 'Token API 模式 (已配置憑證)';
+          } else {
+            statusIcon = '\u274c';
+            statusText = '未連線 (無可用憑證)';
+          }
+          const lines = [
+            `\u{1F4CA} WhatsApp Status`,
+            `  \u{1F517} 連線狀態 : ${statusIcon} ${statusText}`,
+            `  \u{1F4BE} 憑證資訊 : ${(st.hasCreds || apiToken) ? '\u2705已儲存' : '\u274c無'}`,
+            `  \u{1F4DE} 電話號碼 : ${st.phone || '(未設定)'}`,
+            `  \u{1F5A5}\ufe0f primary  : ${this._isPrimary}`,
+            `  \u{1F916} agent    : ${this._cb.isAgentRunning()}`,
+          ];
+          return lines.join('\n');
+        } catch (e) { return '⚠️ 無法連線至 WhatsApp 背景服務：' + String(e); }
       }
 
       case 'whatsapp_disconnect': {
-        if (!this._waConnected && !this._waConnecting && !this._waSock) return '⚠️ WhatsApp Web 目前未連線';
-        await this.disconnect();
-        return '✅ 已中斷 WhatsApp Web 連線';
+        try {
+          const st = await this._rpc({ cmd: 'status' }) as WaStatusResult;
+          if (!st.connected && !st.connecting) return '⚠️ WhatsApp Web 目前未連線';
+          const r = await this._rpc({ cmd: 'disconnect' }) as WaTextResult;
+          this._daemonConnected = false; this._daemonConnecting = false;
+          return r.text;
+        } catch (e) { return '⚠️ 無法連線至 WhatsApp 背景服務：' + String(e); }
       }
 
       case 'whatsapp_save_credentials': {
@@ -875,10 +549,10 @@ export class WhatsAppManager {
         const waAllowed = await this._cb.requestPermission('run', `發送 WhatsApp 訊息至 ${waTo}: ${waMsgFinal.slice(0, 80)}`, 'whatsapp_send');
         if (!waAllowed) return '使用者已拒絕發送 WhatsApp 訊息';
         // --- WA Web (QR 綁定) 模式優先 ---
-        if (this._waConnected && this._waSock) {
+        if (this._daemonConnected) {
           try {
             const jid = `${waTo.replace(/^\+/, '')}@s.whatsapp.net`;
-            await (this._waSock as Record<string, (...a: unknown[]) => unknown>).sendMessage(jid, { text: waMsgFinal });
+            await this._rpc({ cmd: 'send', jid, text: waMsgFinal });
             return `✅ WhatsApp 訊息已發送至 ${args.to as string}（透過 QR 綁定連線）`;
           } catch (e) { return `❌ 發送失敗：${String(e)}`; }
         }
@@ -1008,7 +682,7 @@ export class WhatsAppManager {
   // ── whatsapp_list_chats ───────────────────────────────────────────────────
 
   private _listChats(): string {
-    if (!this._waConnected) {
+    if (!this._daemonConnected) {
       return '⚠️ WhatsApp Web 未連線。請先呼叫 whatsapp_connect。';
     }
     if (this._chatList.size === 0) {

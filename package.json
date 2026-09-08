@@ -7,6 +7,10 @@
   "version": "1.0.1",
   "publisher": "localdev",
   "icon": "AmiClaw.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YCHsu661121/AmiClaw.git"
+  },
   "engines": { "vscode": "^1.90.0" },
   "main": "./out/extension.js",
   "scripts": {
@@ -68,6 +72,10 @@
       {
         "command": "amiAiClaw.clearTodoFile",
         "title": "AmiClaw: 清空 AmiClawToClaudeToDo.md"
+      },
+      {
+        "command": "amiAiClaw.clearWorkspaceData",
+        "title": "AmiClaw: 清除工作目錄所有紀錄與資料"
       },
       {
         "command": "amiAiClaw.sendToChat",
@@ -219,6 +227,18 @@
             "items": { "type": "string" },
             "default": ["llama3", "llama2", "vicuna", "mistral"],
             "description": "Available model options shown in the chat UI"
+          },
+          "amiAiClaw.providerStickyPromptCache": {
+            "type": "boolean",
+            "default": true,
+            "description": "啟用 Provider 黏性提示詞快取：同 provider/context 條件下重複請求會重用已組裝的 system prompt（含深度摘要），降低延遲與 token 前置成本。"
+          },
+          "amiAiClaw.stickyPromptCacheTtlMs": {
+            "type": "number",
+            "default": 120000,
+            "minimum": 5000,
+            "maximum": 600000,
+            "description": "Provider 黏性提示詞快取存活時間（毫秒）。預設 120000（2 分鐘）。"
           },
           "amiAiClaw.visionModel": {
             "type": "string",
@@ -405,6 +425,17 @@
             "type": "string",
             "default": "ubuntu:24.04",
             "description": "沙箱 Docker 影像名稱。run_terminal/run_command 使用此影像的 sh；run_python 若此影像不含 'python' 一詞則自動改用 python:3.12-slim。建議先執行: docker pull ubuntu:24.04"
+          },
+          "amiAiClaw.shellCompatibilityMode": {
+            "type": "string",
+            "enum": ["auto", "powershell", "cmd", "git-bash", "sh"],
+            "default": "auto",
+            "description": "run_command/run_terminal/run_in_background 的 shell 相容模式。auto 會根據命令內容自動選擇 cmd、PowerShell 或 Git Bash（若可用）。"
+          },
+          "amiAiClaw.gitBashPath": {
+            "type": "string",
+            "default": "C:/Program Files/Git/bin/bash.exe",
+            "description": "Windows 下 Git Bash 可執行檔路徑。shellCompatibilityMode=git-bash 或 auto 偵測到 Unix 指令時會優先使用。"
           },
           "amiAiClaw.autoSummarizeHistory": {
             "type": "boolean",

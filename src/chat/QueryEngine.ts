@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { findRelevantMemories } from '../memdir/findRelevantMemories';
 import { buildSystemPrompt, truncateMemoryIndex } from '../context/SystemPromptBuilder';
 import { formatCompactSummary } from '../context/HistoryCompactor';
+import { messageTokenText } from '../context/TokenBudgetManager';
 import { buildWorkspaceDigest, getCurrentContextDepth, fmtSize } from '../context/WorkspaceDigest';
 import {
   addProviderPrefix,
@@ -70,8 +71,9 @@ export interface QueryEngineServices {
     onStats?: (tokens: number, tps: number) => void,
     onThinkChunk?: (chunk: string) => void
   ) => Promise<QueryEngineChatMessage>;
-  getCopilotMultiplier: (model: vscode.LanguageModelChat) => string;
   getCopilotMultiplierById: (id: string) => string;
+  /** 自動偵測目前可用的 GitHub Copilot 模型；未安裝/未登入時回傳 [] */
+  discoverCopilotModels: () => Promise<{ id: string; name: string; multiplier: string }[]>;
   copilotStreamText: (
     modelId: string,
     messages: vscode.LanguageModelChatMessage[],
@@ -117,11 +119,25 @@ interface ProviderInfo {
   displayName: string;
 }
 
+interface StickyPromptCacheEntry {
+  content: string;
+  expiresAt: number;
+}
+
+interface RoutedModel {
+  url: string;
+  model: string;
+  routeKey: string;
+  routePinned: boolean;
+}
+
 export class QueryEngine {
   private _pendingSendCts: vscode.CancellationTokenSource | null = null;
   private _lastOllamaUrl = '';
   private _lastOllamaModel = '';
   private _modelContextLength = 0;   // 從 Ollama /api/show 取得的實際 context window（0 = 未知）
+  private _stickyPromptCache = new Map<string, StickyPromptCacheEntry>();
+  private _stickyRouteByModel = new Map<string, string>();
 
   public constructor(
     private readonly _callbacks: QueryEngineCallbacks,
@@ -184,6 +200,134 @@ export class QueryEngine {
       modelId: normalizedModelId,
       displayName,
     };
+  }
+
+  private hasEmbeddedEndpoint(modelId: string): boolean {
+    const normalized = this.normalizeConfiguredModelId(modelId);
+    if (isCopilotModel(normalized)) { return false; }
+    if (isOpenAIModel(normalized)) {
+      return stripProviderPrefix(normalized).includes('||');
+    }
+    return normalized.includes('||');
+  }
+
+  private getRouteKey(modelId: string): string {
+    const normalized = this.normalizeConfiguredModelId(modelId);
+    if (isCopilotModel(normalized)) {
+      return normalized;
+    }
+    if (isOpenAIModel(normalized)) {
+      const inner = stripProviderPrefix(normalized);
+      const sep = inner.indexOf('||');
+      return sep === -1 ? normalized : `openai::${inner.slice(sep + 2)}`;
+    }
+    const sep = normalized.indexOf('||');
+    return sep === -1 ? normalized : normalized.slice(sep + 2);
+  }
+
+  private resolveRoutedModel(modelId: string, ollamaUrls: string[]): RoutedModel {
+    const normalized = this.normalizeConfiguredModelId(modelId);
+    if (isCopilotModel(normalized)) {
+      return {
+        url: ollamaUrls[0] ?? 'http://localhost:11434',
+        model: normalized,
+        routeKey: this.getRouteKey(normalized),
+        routePinned: true,
+      };
+    }
+    const decoded = this._services.decodeOllamaModel(normalized, ollamaUrls);
+    const routePinned = this.hasEmbeddedEndpoint(normalized);
+    const routeKey = this.getRouteKey(normalized);
+    if (routePinned) {
+      return { url: decoded.url, model: decoded.model, routeKey, routePinned };
+    }
+    const stickyUrl = this._stickyRouteByModel.get(routeKey);
+    if (stickyUrl && ollamaUrls.includes(stickyUrl)) {
+      this._callbacks.log(`[Route] sticky route hit: ${routeKey} -> ${stickyUrl}`);
+      return { url: stickyUrl, model: decoded.model, routeKey, routePinned };
+    }
+    return { url: decoded.url, model: decoded.model, routeKey, routePinned };
+  }
+
+  private markRouteSuccess(routeKey: string, url: string): void {
+    if (!routeKey || !url) { return; }
+    this._stickyRouteByModel.set(routeKey, url);
+  }
+
+  private pickFallbackUrl(urls: string[], currentUrl: string): string | undefined {
+    if (urls.length <= 1) { return undefined; }
+    const candidate = urls.find((u) => u !== currentUrl);
+    return candidate || undefined;
+  }
+
+  private isRetriableRouteError(error: unknown): boolean {
+    const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
+    return /econnrefused|enotfound|ehostunreach|etimedout|network|fetch failed|connection reset|socket hang up|timed out/.test(msg);
+  }
+
+  private getStickyPromptCacheTtlMs(): number {
+    const cfg = vscode.workspace.getConfiguration('amiAiClaw');
+    const ttl = Number(cfg.get<number>('stickyPromptCacheTtlMs', 120000));
+    return Math.min(600000, Math.max(5000, Number.isFinite(ttl) ? ttl : 120000));
+  }
+
+  private async buildSystemContentWithStickyCache(modelId: string): Promise<string> {
+    const cfg = vscode.workspace.getConfiguration('amiAiClaw');
+    const stickyEnabled = cfg.get<boolean>('providerStickyPromptCache', true);
+    const depth = getCurrentContextDepth();
+    const providerId = this.getProviderId(modelId);
+    const activeDoc = vscode.window.activeTextEditor?.document;
+    const activeSig = activeDoc && activeDoc.uri.scheme === 'file'
+      ? `${activeDoc.uri.fsPath}:${activeDoc.version}`
+      : 'none';
+    const rulesLen = (this._callbacks.getProjectRules?.() ?? '').length;
+    const ltmLen = this._callbacks.getLongTermMemory().length;
+    const cacheKey = `${providerId}|${depth}|${activeSig}|rules:${rulesLen}|ltm:${ltmLen}`;
+    const now = Date.now();
+
+    if (stickyEnabled) {
+      const hit = this._stickyPromptCache.get(cacheKey);
+      if (hit && hit.expiresAt > now) {
+        this._callbacks.log(`[PromptCache] hit key=${cacheKey}`);
+        return hit.content;
+      }
+    }
+
+    let systemContent = this.buildSystemContent(false);
+    try {
+      if (depth !== 'file') {
+        const cfgDepth = vscode.workspace.getConfiguration('amiAiClaw');
+        const digest = await buildWorkspaceDigest({
+          depth,
+          maxTotalKb: Math.max(8, cfgDepth.get<number>('outlineMaxKb', 24)),
+          modelContextLength: this._modelContextLength,
+          onProgress: (msg) => this._callbacks.postToWebview({ type: 'agentStepProgress', text: msg }),
+        });
+        if (digest.text) {
+          systemContent += `\n\n${digest.text}`;
+          this._callbacks.postToWebview({
+            type: 'agentStepProgress',
+            text: `🔬 深度解析（${depth}）：注入 ${digest.fileCount} 檔 / ${fmtSize(digest.bytes)} / ${digest.durationMs}ms${digest.truncated ? '（已截斷）' : ''}`,
+          });
+        }
+      }
+    } catch (e: unknown) {
+      this._callbacks.log(`buildWorkspaceDigest failed: ${(e as Error)?.message ?? e}`);
+    }
+
+    if (stickyEnabled) {
+      const ttl = this.getStickyPromptCacheTtlMs();
+      this._stickyPromptCache.set(cacheKey, { content: systemContent, expiresAt: now + ttl });
+      if (this._stickyPromptCache.size > 20) {
+        for (const [key, value] of this._stickyPromptCache) {
+          if (value.expiresAt <= now) {
+            this._stickyPromptCache.delete(key);
+          }
+        }
+      }
+    }
+
+    return systemContent;
   }
 
   /**
@@ -315,9 +459,9 @@ export class QueryEngine {
     const urls = this._services.getOllamaUrls(cfg);
     const rawModel = modelOverride ?? cfg.get<string>('model') ?? '';
     const normalizedModel = this.normalizeConfiguredModelId(rawModel);
-    const { url: baseUrl, model } = isCopilotModel(normalizedModel)
-      ? { url: urls[0], model: normalizedModel }
-      : this._services.decodeOllamaModel(normalizedModel, urls);
+    const routed = this.resolveRoutedModel(normalizedModel, urls);
+    let baseUrl = routed.url;
+    const model = routed.model;
 
     this._callbacks.postToWebview({
       type: 'providerInfo',
@@ -329,29 +473,7 @@ export class QueryEngine {
     // 自動展開 #file/@path 提及
     const expandedPrompt = await this.expandFileMentions(prompt);
 
-    let systemContent = this.buildSystemContent(false);
-    // 深度解析：當 contextDepth 為 outline / full 時，附加整個工作區摘要或完整原始碼到 system prompt
-    try {
-      const depth = getCurrentContextDepth();
-      if (depth !== 'file') {
-        const cfgDepth = vscode.workspace.getConfiguration('amiAiClaw');
-        const digest = await buildWorkspaceDigest({
-          depth,
-          maxTotalKb: Math.max(8, cfgDepth.get<number>('outlineMaxKb', 24)),
-          modelContextLength: this._modelContextLength,
-          onProgress: (msg) => this._callbacks.postToWebview({ type: 'agentStepProgress', text: msg }),
-        });
-        if (digest.text) {
-          systemContent += `\n\n${digest.text}`;
-          this._callbacks.postToWebview({
-            type: 'agentStepProgress',
-            text: `🔬 深度解析（${depth}）：注入 ${digest.fileCount} 檔 / ${fmtSize(digest.bytes)} / ${digest.durationMs}ms${digest.truncated ? '（已截斷）' : ''}`,
-          });
-        }
-      }
-    } catch (e: unknown) {
-      this._callbacks.log(`buildWorkspaceDigest failed: ${(e as Error)?.message ?? e}`);
-    }
+    let systemContent = await this.buildSystemContentWithStickyCache(normalizedModel);
     const chatHistory = this._callbacks.getChatHistory();
     await this.autoSummarizeHistory(chatHistory, model, baseUrl);
     // 通知 webview 更新 context 百分比
@@ -360,7 +482,7 @@ export class QueryEngine {
       const cfgThreshold = cfg.get<number>('autoSummarizeThreshold', 8000);
       const threshold = this._modelContextLength > 0 ? this._modelContextLength : cfgThreshold;
       const { estimateTokens } = this._services;
-      const tokens = Math.ceil(estimateTokens(chatHistory.map(m => m.content ?? '').join('')));
+      const tokens = Math.ceil(estimateTokens(chatHistory.map(m => messageTokenText(m)).join('')));
       const pct = Math.round(tokens / threshold * 100);
       this._callbacks.postToWebview({ type: 'contextPercent', tokens, pct, threshold });
     } catch { /* 非關鍵 */ }
@@ -406,93 +528,46 @@ export class QueryEngine {
     }
 
     try {
-      if (isCopilotModel(model)) {
-        const copilotId = stripProviderPrefix(model);
-        const cts = new vscode.CancellationTokenSource();
-        this._pendingSendCts = cts;
-        try {
-          const copilotMessages: vscode.LanguageModelChatMessage[] = [];
-          if (systemContent.trim()) {
-            copilotMessages.push(vscode.LanguageModelChatMessage.User(`[系統]\n${systemContent}`));
-          }
-          for (const message of recent) {
-            copilotMessages.push(
-              message.role === 'user'
-                ? vscode.LanguageModelChatMessage.User(message.content ?? '')
-                : vscode.LanguageModelChatMessage.Assistant(message.content ?? '')
-            );
-          }
-          copilotMessages.push(vscode.LanguageModelChatMessage.User(expandedPrompt));
-          fullResponse = await this._services.copilotStreamText(
-            copilotId,
-            copilotMessages,
-            (chunk) => this._callbacks.postToWebview({ type: 'assistantChunk', chunk }),
-            cts.token
-          );
-          this._callbacks.trackUsage(
-            copilotId,
-            Math.ceil(this._services.estimateTokens(fullResponse)),
-            this._services.getCopilotMultiplierById(copilotId)
-          );
-        } finally {
-          this._pendingSendCts = null;
-          cts.dispose();
+      try {
+        fullResponse = await this.executeSend(
+          cfg,
+          baseUrl,
+          model,
+          systemContent,
+          recent,
+          expandedPrompt,
+          fullPrompt,
+          images,
+        );
+        this.markRouteSuccess(routed.routeKey, baseUrl);
+      } catch (firstError) {
+        const fallbackUrl = this.pickFallbackUrl(urls, baseUrl);
+        const shouldRetryWithFallback = !routed.routePinned && !!fallbackUrl && !isCopilotModel(model) && this.isRetriableRouteError(firstError);
+        if (!shouldRetryWithFallback) {
+          throw firstError;
         }
-      } else {
-        // ── Ask 模式唯讀工具：當設定啟用且 services 已注入時，走 chat API + tools 迴圈 ──
-        const askToolsEnabled = cfg.get<boolean>('askModeTools', true);
-        const canUseTools = askToolsEnabled
-          && this._services.ollamaChatCallStream
-          && this._services.executeTool
-          && this._services.agentTools;
-        const askReason = [
-          !askToolsEnabled && 'askModeTools=false',
-          !this._services.ollamaChatCallStream && 'ollamaChatCallStream未注入',
-          !this._services.executeTool && 'executeTool未注入',
-          !this._services.agentTools && 'agentTools未注入',
-        ].filter(Boolean).join(', ');
-        this._callbacks.log(`[Ask] model=${model} canUseTools=${!!canUseTools}${askReason ? ` reason=(${askReason})` : ''}`);
-        if (canUseTools) {
-          fullResponse = await this.handleAskWithTools(
-            baseUrl,
-            model,
-            systemContent,
-            recent,
-            expandedPrompt,
-            false // handleSend 為 Ask 模式
-          );
-        } else if (isOpenAIModel(model)) {
-          const response = await this._services.openaiCompatChatCallStream(
-            baseUrl,
-            stripProviderPrefix(model),
-            [
-              ...(systemContent.trim() ? [{ role: 'system' as const, content: systemContent }] : []),
-              ...recent,
-              { role: 'user' as const, content: expandedPrompt },
-            ],
-            [],
-            (chunk) => this._callbacks.postToWebview({ type: 'assistantChunk', chunk }),
-            (tokens, tps) => {
-              this._callbacks.postToWebview({ type: 'streamStats', tokens, tps });
-              this._callbacks.trackUsage(model, tokens);
-            },
-            (chunk) => this._callbacks.postToWebview({ type: 'thinkChunk', chunk, model })
-          );
-          fullResponse = response.content ?? '';
-        } else {
-          fullResponse = await this._services.ollamaGenerateStream(
-            baseUrl,
-            model,
-            fullPrompt,
-            (chunk) => this._callbacks.postToWebview({ type: 'assistantChunk', chunk }),
-            (chunk) => this._callbacks.postToWebview({ type: 'thinkChunk', chunk }),
-            (tokens, tps) => {
-              this._callbacks.postToWebview({ type: 'streamStats', tokens, tps });
-              this._callbacks.trackUsage(model, tokens);
-            },
-            images
-          );
+        this._callbacks.log(`[Route] primary endpoint failed, fallback ${baseUrl} -> ${fallbackUrl}`);
+        this._callbacks.postToWebview({ type: 'streamAbort' });
+        this._callbacks.postToWebview({
+          type: 'agentStepProgress',
+          text: `⚠️ 主要端點失敗，切換到 ${fallbackUrl} 重試中…`,
+        });
+        this._callbacks.postToWebview({ type: 'streamStart', thinking: isOllamaModel(model) });
+        if (isOllamaModel(model)) {
+          await this.ensureModelReady(fallbackUrl!, model);
         }
+        fullResponse = await this.executeSend(
+          cfg,
+          fallbackUrl!,
+          model,
+          systemContent,
+          recent,
+          expandedPrompt,
+          fullPrompt,
+          images,
+        );
+        baseUrl = fallbackUrl!;
+        this.markRouteSuccess(routed.routeKey, baseUrl);
       }
 
       this._callbacks.trackLatency(model, Date.now() - sendStart);
@@ -507,6 +582,109 @@ export class QueryEngine {
       chatHistory.pop();
       this._callbacks.postToWebview({ type: 'error', text: error instanceof Error ? error.message : String(error) });
     }
+  }
+
+  private async executeSend(
+    cfg: vscode.WorkspaceConfiguration,
+    baseUrl: string,
+    model: string,
+    systemContent: string,
+    recent: QueryEngineChatMessage[],
+    expandedPrompt: string,
+    fullPrompt: string,
+    images?: string[]
+  ): Promise<string> {
+    if (isCopilotModel(model)) {
+      const copilotId = stripProviderPrefix(model);
+      const cts = new vscode.CancellationTokenSource();
+      this._pendingSendCts = cts;
+      try {
+        const copilotMessages: vscode.LanguageModelChatMessage[] = [];
+        if (systemContent.trim()) {
+          copilotMessages.push(vscode.LanguageModelChatMessage.User(`[系統]\n${systemContent}`));
+        }
+        for (const message of recent) {
+          copilotMessages.push(
+            message.role === 'user'
+              ? vscode.LanguageModelChatMessage.User(message.content ?? '')
+              : vscode.LanguageModelChatMessage.Assistant(message.content ?? '')
+          );
+        }
+        copilotMessages.push(vscode.LanguageModelChatMessage.User(expandedPrompt));
+        const fullResponse = await this._services.copilotStreamText(
+          copilotId,
+          copilotMessages,
+          (chunk) => this._callbacks.postToWebview({ type: 'assistantChunk', chunk }),
+          cts.token
+        );
+        this._callbacks.trackUsage(
+          copilotId,
+          Math.ceil(this._services.estimateTokens(fullResponse)),
+          this._services.getCopilotMultiplierById(copilotId)
+        );
+        return fullResponse;
+      } finally {
+        this._pendingSendCts = null;
+        cts.dispose();
+      }
+    }
+
+    // ── Ask 模式唯讀工具：當設定啟用且 services 已注入時，走 chat API + tools 迴圈 ──
+    const askToolsEnabled = cfg.get<boolean>('askModeTools', true);
+    const canUseTools = askToolsEnabled
+      && this._services.ollamaChatCallStream
+      && this._services.executeTool
+      && this._services.agentTools;
+    const askReason = [
+      !askToolsEnabled && 'askModeTools=false',
+      !this._services.ollamaChatCallStream && 'ollamaChatCallStream未注入',
+      !this._services.executeTool && 'executeTool未注入',
+      !this._services.agentTools && 'agentTools未注入',
+    ].filter(Boolean).join(', ');
+    this._callbacks.log(`[Ask] model=${model} canUseTools=${!!canUseTools}${askReason ? ` reason=(${askReason})` : ''}`);
+    if (canUseTools) {
+      return this.handleAskWithTools(
+        baseUrl,
+        model,
+        systemContent,
+        recent,
+        expandedPrompt,
+        false // handleSend 為 Ask 模式
+      );
+    }
+
+    if (isOpenAIModel(model)) {
+      const response = await this._services.openaiCompatChatCallStream(
+        baseUrl,
+        stripProviderPrefix(model),
+        [
+          ...(systemContent.trim() ? [{ role: 'system' as const, content: systemContent }] : []),
+          ...recent,
+          { role: 'user' as const, content: expandedPrompt },
+        ],
+        [],
+        (chunk) => this._callbacks.postToWebview({ type: 'assistantChunk', chunk }),
+        (tokens, tps) => {
+          this._callbacks.postToWebview({ type: 'streamStats', tokens, tps });
+          this._callbacks.trackUsage(model, tokens);
+        },
+        (chunk) => this._callbacks.postToWebview({ type: 'thinkChunk', chunk, model })
+      );
+      return response.content ?? '';
+    }
+
+    return this._services.ollamaGenerateStream(
+      baseUrl,
+      model,
+      fullPrompt,
+      (chunk) => this._callbacks.postToWebview({ type: 'assistantChunk', chunk }),
+      (chunk) => this._callbacks.postToWebview({ type: 'thinkChunk', chunk }),
+      (tokens, tps) => {
+        this._callbacks.postToWebview({ type: 'streamStats', tokens, tps });
+        this._callbacks.trackUsage(model, tokens);
+      },
+      images
+    );
   }
 
   /**
@@ -815,19 +993,7 @@ export class QueryEngine {
       }
     }
 
-    try {
-      const chatModels = await vscode.lm.selectChatModels({ vendor: 'copilot' });
-      const seen = new Set<string>();
-      for (const model of chatModels) {
-        if (!seen.has(model.id)) {
-          seen.add(model.id);
-          const name = (model.name || model.family).replace(/\s+\d+x\b|\s+x\d+\b/gi, '').trim();
-          copilotModels.push({ id: model.id, name, multiplier: this._services.getCopilotMultiplier(model) });
-        }
-      }
-    } catch {
-      // Copilot not available
-    }
+    copilotModels = await this._services.discoverCopilotModels();
 
     const currentModel = this.normalizeConfiguredModelId(cfg.get<string>('model') ?? liveModels[0]?.id ?? '');
     if (currentModel && isOllamaModel(currentModel)) {
@@ -941,7 +1107,7 @@ export class QueryEngine {
 
     if (chatHistory.length < 4) { return; }
 
-    const totalTokens = this._services.estimateTokens(chatHistory.map(m => m.content ?? '').join(''));
+    const totalTokens = this._services.estimateTokens(chatHistory.map(m => messageTokenText(m)).join(''));
     if (totalTokens < threshold) { return; }
 
     // 保留最新 4 則，對前面的摘要

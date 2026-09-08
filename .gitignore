@@ -5,3 +5,6 @@ dist/
 openclaw/
 npm-debug.log
 CleanVeb.log
+nul
+.amiclaw/outputs/
+.amiclaw/todo-queue.json

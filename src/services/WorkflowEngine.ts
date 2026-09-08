@@ -64,7 +64,7 @@ export function validateWorkflow(wf: Partial<Workflow>): asserts wf is Workflow 
   if (!wf.description?.trim()) { throw new Error('Workflow 說明不得為空'); }
   if (!Array.isArray(wf.steps) || wf.steps.length === 0) { throw new Error('Workflow 至少需要一個步驟'); }
   for (let i = 0; i < wf.steps.length; i++) {
-    if (!wf.steps[i]?.prompt?.trim()) { throw new Error(步驟  的 prompt 不得為空); }
+    if (!wf.steps[i]?.prompt?.trim()) { throw new Error(`步驟 ${i + 1} 的 prompt 不得為空`); }
   }
 }
 function sanitizeName(name: string): string {

@@ -91,6 +91,26 @@ export function shouldStopAutoCompact(consecutiveFailures: number): boolean {
   return consecutiveFailures >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES;
 }
 
+export interface TokenizableMessage {
+  content?: string | null;
+  tool_calls?: Array<{ function: { name: string; arguments: Record<string, unknown> | string } }>;
+}
+
+/**
+ * 訊息的完整可估算文字：content + tool_calls 的 arguments。
+ * assistant 呼叫工具時 content 常是 null/空字串，實際大量內容（例如整份檔案）都在
+ * tool_calls[].function.arguments 裡；只算 content 會嚴重低估真實 token 用量。
+ */
+export function messageTokenText(msg: TokenizableMessage): string {
+  let text = msg.content ?? '';
+  if (msg.tool_calls) {
+    for (const tc of msg.tool_calls) {
+      text += typeof tc.function.arguments === 'string' ? tc.function.arguments : JSON.stringify(tc.function.arguments);
+    }
+  }
+  return text;
+}
+
 /**
  * 預估字串 token 數。粗略估算：英文約 4 char / token，中文約 1.5 char / token。
  * 若上層已有更精準的 estimator（如 tiktoken），可從外部注入並覆蓋。

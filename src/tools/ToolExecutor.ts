@@ -20,8 +20,10 @@ import { DevToolsProvider } from './providers/DevToolsProvider';
 import { LspProvider } from './providers/LspProvider';
 import { BackgroundProvider } from './providers/BackgroundProvider';
 import { ComputerUseProvider } from './providers/ComputerUseProvider';
+import { initializeCoreHandlers, type ToolHandlerRegistry } from './handlers';
 import { SandboxManager, SHADOW_WRITE_TOOLS } from './SandboxManager';
-import { ToolHook, createAuditHook, createTelemetryHook, createSlowToolWarningHook, ToolCallStats } from './ToolHooks';
+import { createAuditHook, createTelemetryHook, createSlowToolWarningHook } from './ToolHooks';
+import type { ToolHook, ToolCallStats } from './ToolHooks';
 export type { ToolHook, ToolCallStats } from './ToolHooks';
 
 // 對外保留型別重新匯出，避免改動 consumer
@@ -38,6 +40,7 @@ export class ToolExecutor {
 
   // Provider registry: 各 domain 工具逐步遷入， dispatch map 由工具名對映 provider
   private _providerMap = new Map<string, IToolProvider>();
+  private _handlerRegistry: ToolHandlerRegistry;
   private _vscodeProvider = new VscodeProvider();
   private _sandbox: SandboxManager;
   // Lifecycle hooks: beforeTool / afterTool / onToolFailure
@@ -74,6 +77,7 @@ export class ToolExecutor {
         this._providerMap.set(tool, provider);
       }
     }
+    this._handlerRegistry = initializeCoreHandlers();
     // Wire built-in lifecycle hooks
     this._hooks.push(createAuditHook(this._audit, () => this._callbacks.getActiveSessionId()));
     this._telemetryHook = createTelemetryHook(this._callbacks.postToWebview);
@@ -154,7 +158,13 @@ export class ToolExecutor {
     let effectiveArgs = args;
     for (const hook of this._hooks) {
       if (!hook.beforeTool) { continue; }
-      const modified = await hook.beforeTool(name, effectiveArgs, ctx);
+      let modified: Record<string, unknown> | null;
+      try {
+        modified = await hook.beforeTool(name, effectiveArgs, ctx);
+      } catch (error) {
+        this._callbacks.log(`[ToolHook:${hook.hookName ?? 'unnamed'}] beforeTool failed: ${error instanceof Error ? error.message : String(error)}`);
+        continue;
+      }
       if (modified === null) { return `\u26d4 \u5de5\u5177\u300c${name}\u300d\u88ab hook \u963b\u6b62\u57f7\u884c`; }
       effectiveArgs = modified;
     }
@@ -170,7 +180,13 @@ export class ToolExecutor {
       // onToolFailure — first hook that returns a string swallows the error
       for (const hook of this._hooks) {
         if (!hook.onToolFailure) { continue; }
-        const fallback = await hook.onToolFailure(name, effectiveArgs, thrownError, ctx);
+        let fallback: string | undefined;
+        try {
+          fallback = await hook.onToolFailure(name, effectiveArgs, thrownError, ctx);
+        } catch (hookError) {
+          this._callbacks.log(`[ToolHook:${hook.hookName ?? 'unnamed'}] onToolFailure failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+          continue;
+        }
         if (fallback !== undefined) { return fallback; }
       }
       throw thrownError;
@@ -182,10 +198,56 @@ export class ToolExecutor {
     let finalResult = result;
     for (const hook of this._hooks) {
       if (!hook.afterTool) { continue; }
-      const modified = await hook.afterTool(name, effectiveArgs, finalResult, durationMs, ctx);
+      let modified: string | undefined;
+      try {
+        modified = await hook.afterTool(name, effectiveArgs, finalResult, durationMs, ctx);
+      } catch (error) {
+        this._callbacks.log(`[ToolHook:${hook.hookName ?? 'unnamed'}] afterTool failed: ${error instanceof Error ? error.message : String(error)}`);
+        continue;
+      }
       if (modified !== undefined) { finalResult = modified; }
     }
     return finalResult;
+  }
+
+  /**
+   * Transitional dispatcher: handlers own validation, classification, summaries,
+   * and execution telemetry while providers continue to own their mature I/O code.
+   */
+  private async _dispatchProviderViaHandler(
+    name: string,
+    args: Record<string, unknown>,
+    ctx: ToolExecutionContext,
+    provider: IToolProvider,
+  ): Promise<string> {
+    const handler = this._handlerRegistry.getHandler(name);
+    if (!handler) {
+      return this._dispatchWithHooks(name, args, ctx, (effectiveArgs) => provider.execute(name, effectiveArgs, ctx));
+    }
+
+    return this._dispatchWithHooks(name, args, ctx, async (effectiveArgs) => {
+      const validation = handler.validate(name, effectiveArgs);
+      if (!validation.valid) {
+        return `❌ 工具「${name}」參數無效：${validation.error ?? '未知驗證錯誤'}`;
+      }
+
+      const normalizedArgs = validation.normalized ?? effectiveArgs;
+      const classification = handler.classify(name, normalizedArgs);
+      if (classification) {
+        this._callbacks.log(
+          `[ToolHandler:${handler.metadata.name}] ${name}: ${classification.category}; confirmation=${classification.requiresConfirmation}`,
+        );
+      }
+
+      // The bridged executeTool intentionally invokes the selected provider directly.
+      // Calling ToolExecutor.executeTool here would recurse into this handler.
+      const result = await handler.execute(name, normalizedArgs, {
+        ...ctx,
+        executeTool: (_delegatedName, delegatedArgs) => provider.execute(name, delegatedArgs, ctx),
+      });
+      this._callbacks.log(`[ToolHandler] ${handler.audit(name, normalizedArgs, result)}`);
+      return result.output;
+    });
   }
 
   private static readonly TOOL_ALIASES: Record<string, string> = {
@@ -339,15 +401,42 @@ export class ToolExecutor {
           executeTool: (n, a) => this.executeTool(n, a),
           handleWhatsApp: (n, a) => this._callbacks.handleWhatsAppTool(n, a),
         };
-        return provider.execute(name, shadowArgs, ctx);
+        return this._dispatchProviderViaHandler(name, shadowArgs, ctx, provider);
       }
     }
-    // 影子號令： sandbox_init / sandbox_verify / sandbox_commit / sandbox_rollback
-    if (name === 'sandbox_init') { this._sandbox.initShadow(args.session_id as string || Date.now().toString(36)); return '✅ 影子工作區已初始化，後續寫入類操作將進入暫存區等待審核'; }
-    if (name === 'sandbox_verify') { const r = await this._sandbox.verify(); return r.output || (r.passed ? '✅ 驗證通過' : '❌ 驗證失敗'); }
-    if (name === 'sandbox_commit') { const files = await this._sandbox.commit(); return `✅ 已提交 ${files.length} 個檔案至實際工作區\n${files.join('\n')}`; }
-    if (name === 'sandbox_rollback') { this._sandbox.rollback(); return '🗑️ 已回滚影子工作區，真實工作區未改動。'; }
-    if (name === 'sandbox_status') { const s = this._sandbox.getState(); return JSON.stringify({ status: s.status, files: s.files.length, shadowDir: s.shadowDir, verifyPassed: s.verifyPassed }, null, 2); }
+    // Sandbox commands participate in the same lifecycle as registered providers.
+    const sandboxContext: ToolExecutionContext = {
+      callbacks: this._callbacks,
+      cache: this._cache,
+      audit: this._audit,
+      wsRoot,
+      folders,
+      requestPermission: (cat, desc, tool, diff) => this.requestPermission(cat, desc, tool ?? '', diff),
+      resolvePath,
+      resolvePathSmart: resolvePathWithPriority,
+      executeTool: (n, a) => this.executeTool(n, a),
+      handleWhatsApp: (n, a) => this._callbacks.handleWhatsAppTool(n, a),
+    };
+    if (name === 'sandbox_init') return this._dispatchWithHooks(name, args, sandboxContext, async (eff) => {
+      this._sandbox.initShadow(eff.session_id as string || Date.now().toString(36));
+      return '✅ 影子工作區已初始化，後續寫入類操作將進入暫存區等待審核';
+    });
+    if (name === 'sandbox_verify') return this._dispatchWithHooks(name, args, sandboxContext, async () => {
+      const result = await this._sandbox.verify();
+      return result.output || (result.passed ? '✅ 驗證通過' : '❌ 驗證失敗');
+    });
+    if (name === 'sandbox_commit') return this._dispatchWithHooks(name, args, sandboxContext, async () => {
+      const files = await this._sandbox.commit();
+      return `✅ 已提交 ${files.length} 個檔案至實際工作區\n${files.join('\n')}`;
+    });
+    if (name === 'sandbox_rollback') return this._dispatchWithHooks(name, args, sandboxContext, async () => {
+      this._sandbox.rollback();
+      return '🗑️ 已回滚影子工作區，真實工作區未改動。';
+    });
+    if (name === 'sandbox_status') return this._dispatchWithHooks(name, args, sandboxContext, async () => {
+      const state = this._sandbox.getState();
+      return JSON.stringify({ status: state.status, files: state.files.length, shadowDir: state.shadowDir, verifyPassed: state.verifyPassed }, null, 2);
+    });
 
     // Provider dispatch with lifecycle hooks (beforeTool / afterTool / onToolFailure)
     const _provider = this._providerMap.get(name);
@@ -364,7 +453,7 @@ export class ToolExecutor {
         executeTool: (n, a) => this.executeTool(n, a),
         handleWhatsApp: (n, a) => this._callbacks.handleWhatsAppTool(n, a),
       };
-      return this._dispatchWithHooks(name, args, _ctx, (eff) => _provider.execute(name, eff, _ctx));
+      return this._dispatchProviderViaHandler(name, args, _ctx, _provider);
     }
 
 
