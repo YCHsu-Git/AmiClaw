@@ -46,6 +46,8 @@ export class ToolExecutor {
   // Lifecycle hooks: beforeTool / afterTool / onToolFailure
   private _hooks: ToolHook[] = [];
   private _telemetryHook: ReturnType<typeof createTelemetryHook> | undefined;
+  // Compare 模式公平性限制：非 null 時，僅允許存取 compare-results/<ownDir>，禁止讀取其他模型的產出
+  private _compareGuard: { ownDir: string } | null = null;
 
   public constructor(private readonly _callbacks: ToolExecutorCallbacks) {
     this._audit = new ToolAuditLog(this._callbacks.getExtensionContext());
@@ -131,6 +133,47 @@ export class ToolExecutor {
       argsSnippet: summarizeToolArgsForAudit(args),
       error,
     });
+  }
+
+  /** Compare 模式期間限制工具只能存取 `compare-results/<ownDir>`，避免各模型互相偷看對方產出。傳 null 解除限制。 */
+  public setCompareGuard(ownDir: string | null): void {
+    this._compareGuard = ownDir ? { ownDir } : null;
+  }
+
+  private static readonly COMPARE_GUARD_PATH_KEYS = ['path', 'src', 'dest', 'new_path', 'a', 'b', 'path_a', 'path_b', 'root'];
+
+  private _normalizeForCompareGuard(raw: string, wsRoot: string): string {
+    let p = raw.replace(/\\/g, '/');
+    if (path.isAbsolute(raw)) {
+      const rootPosix = wsRoot.replace(/\\/g, '/');
+      if (p.toLowerCase().startsWith(rootPosix.toLowerCase())) { p = p.slice(rootPosix.length); }
+    }
+    return p.replace(/^\.\//, '').replace(/^\/+/, '');
+  }
+
+  /** 傳回禁止存取的訊息字串，或 null（允許存取）。 */
+  private _checkCompareGuard(args: Record<string, unknown>, wsRoot: string): string | null {
+    if (!this._compareGuard) { return null; }
+    const { ownDir } = this._compareGuard;
+    const ownPrefix = `compare-results/${ownDir}`;
+    const candidates: string[] = [];
+    for (const key of ToolExecutor.COMPARE_GUARD_PATH_KEYS) {
+      const v = args[key];
+      if (typeof v === 'string' && v) { candidates.push(v); }
+    }
+    if (Array.isArray(args.paths)) {
+      for (const v of args.paths as unknown[]) { if (typeof v === 'string' && v) { candidates.push(v); } }
+    }
+    for (const raw of candidates) {
+      const norm = this._normalizeForCompareGuard(raw, wsRoot);
+      if (norm === 'compare-results') {
+        return `\u{1F6AB} Compare \u6a21\u5f0f\u9650\u5236\uff1a\u7981\u6b62\u5217\u51fa compare-results \u6839\u76ee\u9304\uff08\u6703\u6d29\u6f0f\u5176\u4ed6\u6a21\u578b\u7684\u6bd4\u8f03\u7d50\u679c\uff09\u3002\u8acb\u76f4\u63a5\u5b58\u53d6\u4f60\u81ea\u5df1\u7684\u76ee\u9304\u300c${ownPrefix}\u300d\u3002`;
+      }
+      if (norm.startsWith('compare-results/') && norm !== ownPrefix && !norm.startsWith(`${ownPrefix}/`)) {
+        return `\u{1F6AB} Compare \u6a21\u5f0f\u9650\u5236\uff1a\u7981\u6b62\u8b80\u53d6\u5176\u4ed6\u6a21\u578b\u7684\u6bd4\u8f03\u7d50\u679c\u300c${norm}\u300d\uff0c\u4ee5\u514d\u5f71\u97ff\u516c\u5e73\u6027\u3002\u8acb\u53ea\u5b58\u53d6\u4f60\u81ea\u5df1\u7684\u76ee\u9304\u300c${ownPrefix}\u300d\u3002`;
+      }
+    }
+    return null;
   }
 
   /**
@@ -314,6 +357,10 @@ export class ToolExecutor {
     }
     const folders = vscode.workspace.workspaceFolders ?? [];
     const wsRoot = folders[0]?.uri.fsPath ?? '';
+    if (this._compareGuard) {
+      const guardBlock = this._checkCompareGuard(args, wsRoot);
+      if (guardBlock) { return guardBlock; }
+    }
     const resolvePath = (p: string) => {
       if (!p) { return wsRoot; }
       if (path.isAbsolute(p)) { return p; }

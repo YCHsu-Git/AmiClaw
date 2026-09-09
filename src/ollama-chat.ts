@@ -531,6 +531,7 @@ export class OllamaChatPanel {
       getAgentMessagesBySession: () => this._agentExecutor.getAgentMessagesBySession(),
       executeAgent: (prompt, model, recordToShortTerm, waTriggered) => this._agentExecutor.handleAgent(prompt, model, recordToShortTerm, waTriggered),
       executeTool: (name, args) => this.executeTool(name, args),
+      setCompareGuard: (ownDir) => this._tools.setCompareGuard(ownDir),
       getSystemContent: (includeAtlassian = true) => this._queryEngine.buildSystemContent(includeAtlassian),
       trackUsage: (model, tokens, multiplier, toolCall) => this.trackUsage(model, tokens, multiplier, toolCall),
       trackLatency: (model, ms) => this.trackLatency(model, ms),
@@ -898,7 +899,7 @@ export class OllamaChatPanel {
           }
           case 'teamSend':
             this.switchChatSession(message.sessionId);
-            this.handleTeamSend(message.prompt, message.models, message.rounds, message.teamExecMode, message.maxParallel, message.roles).catch(() => {});
+            this.handleTeamSend(message.prompt, message.models, message.rounds, message.teamExecMode, message.maxParallel, message.roles, message.judgeModel).catch(() => {});
             break;
           case 'teamStop':
             this._team.cancel();
@@ -1473,8 +1474,8 @@ export class OllamaChatPanel {
     return getHtmlForWebview(_webview);
   }
 
-  private async handleTeamSend(prompt: string, selectedModels?: string[], rounds?: string | number, teamExecMode?: string, maxParallel?: number, roles?: string[]): Promise<void> {
-    return this._team.handleTeamSend(prompt, selectedModels, rounds, teamExecMode, maxParallel, roles);
+  private async handleTeamSend(prompt: string, selectedModels?: string[], rounds?: string | number, teamExecMode?: string, maxParallel?: number, roles?: string[], judgeModel?: string): Promise<void> {
+    return this._team.handleTeamSend(prompt, selectedModels, rounds, teamExecMode, maxParallel, roles, judgeModel);
   }
 
 

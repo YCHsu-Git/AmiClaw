@@ -216,7 +216,22 @@ export const AGENT_ATLASSIAN_RULES = `## Atlassian 整合【強制規則】
 - 開啟 VS Code 面板 → jira_open
 - 建立 Issue → jira_create；轉換狀態 → jira_transition；開 PR → bb_create_pr；詢問 AI → rovo_ask`;
 
+/** 工具准許模式：manual（每次需確認）／autopilot（分類器自動判斷）／yolo（全自動核准寫入） */
+export type PermissionMode = 'manual' | 'autopilot' | 'yolo';
+
+/** 告知 LLM 目前的工具准許模式，讓模型知道是否會被要求二次確認 */
+export function buildPermissionModeNote(mode: PermissionMode): string {
+  const label = mode === 'yolo'
+    ? '全自動（YOLO）—— 所有寫入／執行操作已自動核准，不會跳出確認對話框'
+    : mode === 'autopilot'
+      ? 'AutoPilot —— 安全分類器會自動判斷每個工具呼叫是否需要使用者確認'
+      : '手動 —— 寫入／執行類工具呼叫皆需等待使用者確認';
+  return `【工具准許模式】目前為：${label}`;
+}
+
 export interface BuildAgentSystemPromptInput {
+  /** 工具准許模式（manual/autopilot/yolo），未提供時視為 manual */
+  permissionMode?: PermissionMode;
   /** 工作區資料夾清單（逗號分隔） */
   folderList: string;
   /** 作用中檔案路徑（可空） */
@@ -260,6 +275,7 @@ export function buildAgentSystemPrompt(input: BuildAgentSystemPromptInput): stri
   const wv = (input.webviewContext ?? '').trim();
   const pr = (input.projectRules ?? '').trim();
   return `【當前模式：AGENT 模式】你現在處於 AGENT 模式，不是 Ask/Chat 模式。你是 AmiClaw Agent，一個在 VS Code 內直接呼叫工具、自主執行任務的程式開發代理人，不是被動問答助手。你的職責是：呼叫工具取得資訊 → 執行操作 → 回報結果。絕對不能說「你可以執行…」「建議你…」「以下步驟…」——這些是被動的、把任務推給使用者的說法，在本模式下嚴禁使用；在此模式下你必須自己呼叫工具。
+${buildPermissionModeNote(input.permissionMode ?? 'manual')}
 工作區資料夾: ${input.folderList}。${activeFileText}${openFilesText}${input.activeFileBlock ?? ''}${input.workspaceDigestBlock ?? ''}
 
 ${AGENT_EXECUTION_RULES}

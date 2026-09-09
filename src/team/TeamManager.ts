@@ -22,6 +22,8 @@ export interface TeamManagerCallbacks {
   getAgentMessagesBySession: () => Record<string, TeamManagerChatMessage[]>;
   executeAgent: (prompt: string, model: string, recordToShortTerm?: boolean, waTriggered?: boolean) => Promise<void>;
   executeTool: (name: string, args: Record<string, unknown>) => Promise<string>;
+  /** Compare 模式公平性限制：非 null 時工具僅能存取 compare-results/<ownDir>，傳 null 解除限制 */
+  setCompareGuard: (ownDir: string | null) => void;
   getSystemContent: (includeAtlassian?: boolean) => string;
   trackUsage: (model: string, tokens: number, multiplier?: string, toolCall?: boolean) => void;
   trackLatency: (model: string, ms: number) => void;
@@ -117,13 +119,16 @@ export class TeamManager {
     return this._callbacks.getAgentMessagesBySession();
   }
 
-  public async handleTeamSend(prompt: string, selectedModels?: string[], rounds?: string | number, teamExecMode?: string, maxParallel?: number, roles?: string[]): Promise<void> {
+  public async handleTeamSend(prompt: string, selectedModels?: string[], rounds?: string | number, teamExecMode?: string, maxParallel?: number, roles?: string[], judgeModel?: string): Promise<void> {
     const cfg = vscode.workspace.getConfiguration('amiAiClaw');
     const configuredModel = cfg.get<string>('model') ?? '';
     const primaryOllamaModel = (selectedModels && selectedModels.length > 0)
       ? selectedModels.find(m => isOllamaModel(m)) ?? selectedModels[0]
       : configuredModel;
-    const allModels = (selectedModels && selectedModels.length > 0) ? selectedModels.slice(0, 5) : (primaryOllamaModel ? [primaryOllamaModel] : []);
+    // compare 模式不限制模型數量：可同時比較所有已選 LLM
+    const allModels = (selectedModels && selectedModels.length > 0)
+      ? (teamExecMode === 'compare' ? selectedModels : selectedModels.slice(0, 5))
+      : (primaryOllamaModel ? [primaryOllamaModel] : []);
 
     this._teamCancel = false;
     const roundsSelected = rounds ?? '20';
@@ -142,7 +147,7 @@ export class TeamManager {
       return this._handleTeamManager(prompt, allModels, roundsNum, roles);
     }
     if (teamExecMode === 'compare') {
-      return this._handleTeamCompare(prompt, allModels);
+      return this._handleTeamCompare(prompt, allModels, judgeModel);
     }
     if (teamExecMode === 'clone') {
       return this._handleTeamClone(prompt, allModels[0] ?? '');
@@ -941,7 +946,12 @@ export class TeamManager {
     this._panel.webview.postMessage({ type: 'agentStatus', running: false });
   }
 
-  private async _handleTeamCompare(prompt: string, allModels: string[]): Promise<void> {
+  /**
+   * Compare 模式：依使用者勾選順序（1~N）依序（非平行）以完整 Agent 模式執行同一指令，
+   * 每個 LLM 各自將產生的程式碼寫入 `compare-results/<LLM>/`；全部完成後由裁判模型
+   * 針對每個目錄的產出撰寫 `<LLM>.md` 評價報告。
+   */
+  private async _handleTeamCompare(prompt: string, allModels: string[], judgeModel?: string): Promise<void> {
     if (allModels.length === 0) {
       this._panel.webview.postMessage({ type: 'error', text: '模型比較至少需選 1 個模型' });
       return;
@@ -950,58 +960,111 @@ export class TeamManager {
     const urls = this._services.getOllamaUrls(cfg);
     const COLORS = TEAM_COLORS;
     const getDisplay = (m: string) => getWorkerDisplay(m, urls, (id, u) => this._services.decodeOllamaModel(id, u));
+    const dirNames = TeamManager._uniqueSanitizedNames(allModels);
 
     this._teamCancel = false;
-    this._panel.webview.postMessage({ type: 'teamTodoList', tasks: allModels.map(m => getDisplay(m)) });
+    this._panel.webview.postMessage({ type: 'teamTodoList', tasks: allModels.map((m, i) => `[${i + 1}/${allModels.length}] ${getDisplay(m)}`) });
 
-    const _cmpStart = Date.now();
-    await Promise.all(allModels.map(async (model, mi) => {
+    const origPost = this._panel.webview.postMessage.bind(this._panel.webview);
+
+    // ── 階段一：依序讓每個 LLM 以完整 Agent 模式（可呼叫工具寫檔）產生程式碼 ──
+    for (let mi = 0; mi < allModels.length && !this._teamCancel; mi++) {
+      const model = allModels[mi];
       const color = COLORS[mi % COLORS.length];
       const display = getDisplay(model);
+      const dirName = dirNames[mi];
       const id = `tcmp_${mi}`;
 
       this._panel.webview.postMessage({ type: 'teamTodoStart', idx: mi, worker: display });
-      this._panel.webview.postMessage({ type: 'teamMemberStart', id, model: `🆚 ${display}`, color, task: prompt });
+      this._panel.webview.postMessage({ type: 'teamMemberStart', id, model: `🆚 [${mi + 1}/${allModels.length}] ${display}`, color, task: prompt });
 
-      const systemContent = this._callbacks.getSystemContent(false);
-      const t0 = Date.now();
+      // 借用 Agent 執行通道，但把輸出導回本 compare 成員泡泡，而非主聊天視窗
+      const patchedPost = (msg: object & { type?: string }): Thenable<boolean> => {
+        const t = (msg as { type?: string }).type;
+        if (t === 'assistant') { origPost({ type: 'teamResponseChunk', id, chunk: (msg as { text?: string }).text ?? '' }); return Promise.resolve(true); }
+        if (t === 'assistantChunk') { origPost({ type: 'teamResponseChunk', id, chunk: (msg as { chunk?: string }).chunk ?? '' }); return Promise.resolve(true); }
+        return origPost(msg);
+      };
+      (this._panel.webview as { postMessage: (msg: object) => Thenable<boolean> }).postMessage = patchedPost;
+      // 每個 LLM 使用乾淨的 Agent 對話歷史，避免互相汙染比較結果
+      this._agentMessages = [];
+      this._agentMessagesBySession[this._activeSessionId] = this._agentMessages;
+
+      const execPrompt = `${prompt}\n\n【輸出規則－強制】請將本次產生的所有程式碼與檔案，全部寫入相對路徑 \`compare-results/${dirName}/\` 目錄下（呼叫 write_file 等工具時路徑請以此為前綴），不要修改或建立此目錄以外的任何檔案。禁止讀取或列出 compare-results 目錄下其他模型的資料夾，這是公平比較的規則。完成後請簡短說明你做了什麼。`;
+      this._callbacks.setCompareGuard(dirName);
       try {
-        if (model.startsWith('copilot::')) {
-          const family = model.slice('copilot::'.length);
-          const msgs: vscode.LanguageModelChatMessage[] = [];
-          if (systemContent.trim()) msgs.push(vscode.LanguageModelChatMessage.User(`[系統]\n${systemContent}`));
-          msgs.push(vscode.LanguageModelChatMessage.User(prompt));
-          const cts = new vscode.CancellationTokenSource();
-          const response = await this._services.copilotStreamText(family, msgs,
-            (chunk) => { if (!this._teamCancel) this._panel.webview.postMessage({ type: 'teamResponseChunk', id, chunk }); },
-            cts.token);
-          cts.dispose();
-          const tokenEst = Math.ceil(this._services.estimateTokens(response));
-          this._callbacks.trackUsage(family, tokenEst, this._services.getCopilotMultiplierById(family));
-          this._callbacks.trackLatency(family, Date.now() - t0);
-        } else {
-          const { url, model: mName } = this._services.decodeOllamaModel(model, urls);
-          const messages: TeamManagerChatMessage[] = [];
-          if (systemContent.trim()) messages.push({ role: 'system', content: systemContent });
-          messages.push({ role: 'user', content: prompt });
-          const response = await this._services.ollamaChatStream(url, mName, messages,
-            (chunk) => { if (!this._teamCancel) this._panel.webview.postMessage({ type: 'teamResponseChunk', id, chunk }); },
-            undefined,
-            (tokens) => { this._callbacks.trackUsage(mName, tokens); });
-          this._callbacks.trackLatency(mName, Date.now() - t0);
-          void response;
-        }
+        await this._callbacks.executeAgent(execPrompt, model, false);
       } catch (e) {
-        const errMsg = e instanceof Error ? e.message : String(e);
-        this._panel.webview.postMessage({ type: 'teamResponseChunk', id, chunk: `\n[錯誤] ${errMsg}` });
+        origPost({ type: 'teamResponseChunk', id, chunk: `\n[錯誤] ${e instanceof Error ? e.message : String(e)}` });
+      } finally {
+        this._callbacks.setCompareGuard(null);
       }
 
+      (this._panel.webview as { postMessage: (msg: object) => Thenable<boolean> }).postMessage = origPost;
       this._panel.webview.postMessage({ type: 'teamMemberEnd', id });
       this._panel.webview.postMessage({ type: 'teamTodoDone', idx: mi });
-    }));
+    }
 
-    this._callbacks.trackLatency('compare-total', Date.now() - _cmpStart);
+    if (this._teamCancel) { this._panel.webview.postMessage({ type: 'teamEnd', agentFollows: false }); return; }
+
+    // ── 階段二：裁判模型針對每個 LLM 的產出撰寫 <LLM>.md 評價 ──
+    const judge = (judgeModel && allModels.includes(judgeModel)) ? judgeModel : allModels[0];
+    this._panel.webview.postMessage({ type: 'teamSynthStart' });
+    this._panel.webview.postMessage({ type: 'teamSynthChunk', chunk: `🧑‍⚖️ 裁判模型 ${getDisplay(judge)} 開始評分…\n\n` });
+
+    for (let mi = 0; mi < allModels.length && !this._teamCancel; mi++) {
+      const model = allModels[mi];
+      const display = getDisplay(model);
+      const dirName = dirNames[mi];
+      const dirRel = `compare-results/${dirName}`;
+
+      let listing = '';
+      try { listing = await this._callbacks.executeTool('list_dir', { path: dirRel }); } catch (e) { listing = `(無法列出目錄：${e instanceof Error ? e.message : String(e)})`; }
+      const relFiles = listing.split('\n').map(l => l.trim()).filter(l => l && !l.endsWith('/')).map(l => `${dirRel}/${l}`);
+      let filesText = '(無可讀取的檔案)';
+      if (relFiles.length > 0) {
+        try { filesText = await this._callbacks.executeTool('read_files', { paths: relFiles.slice(0, 30) }); } catch (e) { filesText = `(無法讀取檔案：${e instanceof Error ? e.message : String(e)})`; }
+      }
+
+      const judgePrompt = `你是程式碼評審裁判。以下是任務要求，以及模型「${display}」針對此任務所產生的程式碼／檔案。\n\n【任務】\n${prompt}\n\n【目錄清單：${dirRel}】\n${listing || '(空)'}\n\n【檔案內容】\n${filesText}\n\n請針對「${display}」這次的表現撰寫一份簡短評價報告（Markdown 格式），至少包含：\n1. 完成度（是否確實完成任務）\n2. 程式碼品質（可讀性、正確性、是否遵循既有慣例）\n3. 優點\n4. 缺點／風險\n5. 總評分（1-10 分）\n只輸出 Markdown 內容本身，不要加額外說明。`;
+
+      let evalText = '';
+      try {
+        if (judge.startsWith('copilot::')) {
+          evalText = await this.copilotStream(judge.slice('copilot::'.length), judgePrompt, (c) => { if (!this._teamCancel) this._panel.webview.postMessage({ type: 'teamSynthChunk', chunk: c }); });
+        } else {
+          const { url, model: mName } = this._services.decodeOllamaModel(judge, urls);
+          evalText = await this._services.ollamaGenerateStream(url, mName, judgePrompt, (c) => { if (!this._teamCancel) this._panel.webview.postMessage({ type: 'teamSynthChunk', chunk: c }); });
+        }
+      } catch (e) {
+        evalText = `評分失敗：${e instanceof Error ? e.message : String(e)}`;
+      }
+
+      const mdPath = `${dirRel}/${dirName}.md`;
+      try {
+        await this._callbacks.executeTool('write_file', { path: mdPath, content: evalText || '（無評價內容）' });
+        this._panel.webview.postMessage({ type: 'teamSynthChunk', chunk: `\n\n✅ ${display} → ${mdPath}\n\n` });
+      } catch (e) {
+        this._panel.webview.postMessage({ type: 'teamSynthChunk', chunk: `\n\n⚠️ 寫入 ${mdPath} 失敗：${e instanceof Error ? e.message : String(e)}\n\n` });
+      }
+    }
+
     this._panel.webview.postMessage({ type: 'teamEnd', agentFollows: false });
+  }
+
+  /** 把 model id 轉成可安全當資料夾名稱的字串；重複時附加流水號避免互相覆蓋。 */
+  private static _uniqueSanitizedNames(models: string[]): string[] {
+    const sanitize = (m: string) => {
+      const stripped = m.replace(/^copilot::/, '').replace(/^copilot\//, '').replace(/^openai::/, '');
+      const clean = stripped.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+      return clean || 'model';
+    };
+    const seen = new Map<string, number>();
+    return models.map(sanitize).map((name) => {
+      const n = (seen.get(name) ?? 0) + 1;
+      seen.set(name, n);
+      return n > 1 ? `${name}-${n}` : name;
+    });
   }
 
   private async _handleTeamClone(prompt: string, model: string): Promise<void> {

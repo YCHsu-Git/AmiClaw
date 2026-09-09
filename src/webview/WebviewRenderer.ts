@@ -580,10 +580,14 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       </div>
       <div id="comparePicker">
         <div id="comparePickerBar">
-          <span style="font-size:11px;font-weight:700">&#x1F19A; 模型比較（選 2-5 個，同一問題各自作答）</span>
+          <span style="font-size:11px;font-weight:700">&#x1F19A; 模型比較（依 1~N 順序以 Agent 模式產生程式碼，寫入 compare-results/&lt;LLM&gt;/）</span>
            <button class="team-pick-mini-btn" id="comparePickerRefresh" title="重新整理比較模型">&#x1F504;</button>
+            <label style="font-size:11px;margin-left:8px">評分裁判：</label>
+            <select id="compareJudgeSelect" style="font-size:11px;padding:3px 6px;border-radius:4px;max-width:160px">
+              <option value="">自動（清單中第一個）</option>
+            </select>
           <span style="flex:1"></span>
-          <span id="comparePickerCount">0/5 已選</span>
+          <span id="comparePickerCount">0 已選</span>
         </div>
         <div id="comparePickerList"><span style="font-size:11px;opacity:0.6">載入中…</span></div>
       </div>
@@ -899,47 +903,44 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       }
 
       function setInteractionMode(mode, shouldFetchModels) {
-        agentMode = mode === 'agent';
-        teamMode = mode === 'team';
-        compareMode = mode === 'compare';
-        debateMode = mode === 'debate';
+        interactionMode = mode;
         var modeSelect = document.getElementById('modeSelect');
         if (modeSelect && modeSelect.value !== mode) { modeSelect.value = mode; }
         var teamPicker = document.getElementById('teamPicker');
         var comparePicker = document.getElementById('comparePicker');
         var debatePicker = document.getElementById('debatePicker');
-        if (teamPicker) teamPicker.classList.toggle('visible', teamMode);
-        if (comparePicker) comparePicker.classList.toggle('visible', compareMode);
-        if (debatePicker) debatePicker.classList.toggle('visible', debateMode);
+        if (teamPicker) teamPicker.classList.toggle('visible', mode === 'team');
+        if (comparePicker) comparePicker.classList.toggle('visible', mode === 'compare');
+        if (debatePicker) debatePicker.classList.toggle('visible', mode === 'debate');
         var sendHint = cfgSendKey === 'Ctrl+Enter' ? 'Ctrl+Enter 送出' : 'Enter 送出';
         if (prompt) {
-          prompt.placeholder = agentMode
+          prompt.placeholder = mode === 'agent'
             ? '輸入任務… Agent 會自動使用工具 (' + sendHint + ')'
-            : teamMode
+            : mode === 'team'
               ? '輸入問題… 所選 AI 會同時回答 (' + sendHint + ')'
-              : compareMode
+              : mode === 'compare'
                 ? '輸入問題… 多個 AI 並排回答 (' + sendHint + ')'
-                : debateMode
+                : mode === 'debate'
                   ? '輸入議題或任務… (' + sendHint + ')'
                   : '輸入訊息… (' + sendHint + (cfgSendKey === 'Ctrl+Enter' ? ' / Enter 換行' : ' / Ctrl+Enter 換行') + ')';
         }
         if (sendBtn) {
-          sendBtn.title = agentMode
+          sendBtn.title = mode === 'agent'
             ? '送出任務給 Agent (' + sendHint + ')'
             : '送出訊息 (' + sendHint + ')';
         }
         if (statusBar) {
-          statusBar.textContent = agentMode
+          statusBar.textContent = mode === 'agent'
             ? '🤖 Agent 模式 — AI 可自動讀寫檔案、執行命令'
-            : teamMode
+            : mode === 'team'
               ? '👥 選擇團隊成員後輸入問題'
-              : compareMode
+              : mode === 'compare'
                 ? '🆚 選擇比較模型後輸入問題'
-                : debateMode
+                : mode === 'debate'
                   ? '⚔️ 對話模式：選 2 個 AI 辩論，可加第 3 個裁判'
                   : '💬 Ask 模式 — 直接對話，不使用工具';
         }
-        if (shouldFetchModels && (teamMode || compareMode || debateMode)) {
+        if (shouldFetchModels && (mode === 'team' || mode === 'compare' || mode === 'debate')) {
           vscode.postMessage({ type: 'fetchTeamModels' });
         }
       }
@@ -950,7 +951,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           const msg = event.data;
           dbg('MSG: ' + msg.type + (msg.ok !== undefined ? ' ok=' + msg.ok : '') + (msg.url ? ' url=' + msg.url : '') + (msg.message ? ' msg=' + msg.message : ''));
           if (debugPanel && debugPanel.style.display === 'block') { debugPanel.textContent = window._debugLog.join('\\n'); debugPanel.scrollTop = debugPanel.scrollHeight; }
-          if (msg.type === 'assistant')          { clearPendingBubble(); _agentStepNode = null; _streamNode = null; setRunningState(false); appendMessage('assistant', msg.text, msg.thinking, msg.tokens); if (statusBar && msg.tokens) { var _aML = agentMode ? '\uD83E\uDD16 Agent \u6A21\u5F0F' : (teamMode ? '\uD83D\uDC65 Team \u6A21\u5F0F' : '\uD83D\uDCAC Ask \u6A21\u5F0F'); statusBar.textContent = _aML + '\u2003\u2014\u2003~' + msg.tokens + ' tokens'; } if (_pendingTitleInfo) { var _pti = _pendingTitleInfo; _pendingTitleInfo = null; vscode.postMessage({ type: 'generateChatTitle', sessionId: _pti.sessionId, userMsg: _pti.userText, assistantMsg: (msg.text || '').slice(0, 500) }); } }
+          if (msg.type === 'assistant')          { clearPendingBubble(); _agentStepNode = null; _streamNode = null; setRunningState(false); appendMessage('assistant', msg.text, msg.thinking, msg.tokens); if (statusBar && msg.tokens) { var _aML = interactionMode === 'agent' ? '\uD83E\uDD16 Agent \u6A21\u5F0F' : (interactionMode === 'team' ? '\uD83D\uDC65 Team \u6A21\u5F0F' : '\uD83D\uDCAC Ask \u6A21\u5F0F'); statusBar.textContent = _aML + '\u2003\u2014\u2003~' + msg.tokens + ' tokens'; } if (_pendingTitleInfo) { var _pti = _pendingTitleInfo; _pendingTitleInfo = null; vscode.postMessage({ type: 'generateChatTitle', sessionId: _pti.sessionId, userMsg: _pti.userText, assistantMsg: (msg.text || '').slice(0, 500) }); } }
           else if (msg.type === 'streamStart')   { _currentStreamText = ''; setBreathState(true); if (msg.thinking !== false) { startStreamThinkingPlaceholder(); } else { clearPendingBubble(); getOrCreateStreamNode(); } }
           else if (msg.type === 'thinkChunk')    { clearStreamThinkingPlaceholder(); appendThinkChunk(msg.chunk, msg.model); }
           else if (msg.type === 'assistantChunk'){ clearStreamThinkingPlaceholder(); _currentStreamText += msg.chunk; appendChunk(msg.chunk); }
@@ -981,7 +982,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
             if (_sbE) { rerenderBubbleMd(_sbE); }
             // 更新 statusBar 顯示 token 資訊
             if (statusBar) {
-              var _modeLabel = agentMode ? '\uD83E\uDD16 Agent \u6A21\u5F0F' : (teamMode ? '\uD83D\uDC65 Team \u6A21\u5F0F' : '\uD83D\uDCAC Ask \u6A21\u5F0F');
+              var _modeLabel = interactionMode === 'agent' ? '\uD83E\uDD16 Agent \u6A21\u5F0F' : (interactionMode === 'team' ? '\uD83D\uDC65 Team \u6A21\u5F0F' : '\uD83D\uDCAC Ask \u6A21\u5F0F');
               var _tokText = '';
               if (_lastStreamTokens) {
                 _tokText = '~' + _lastStreamTokens + ' tokens  ' + _lastStreamTps.toFixed(1) + ' t/s';
@@ -1049,7 +1050,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
               _lastTokenInfo = '';
             } else {
               setBreathState(false);
-              if (statusBar) statusBar.textContent = _lastTokenInfo || (agentMode ? '\ud83e\udd16 Agent \u6a21\u5f0f' : '');
+              if (statusBar) statusBar.textContent = _lastTokenInfo || (interactionMode === 'agent' ? '\ud83e\udd16 Agent \u6a21\u5f0f' : '');
             }
             _agentStatusRunning = !!msg.running; setRunningState(msg.running);
           }
@@ -1306,10 +1307,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       let _lastStreamTokens = 0;
       let _lastStreamTps = 0;
       let _pendingBubble = null;
-      let agentMode = true;  // agent mode is now Coordinator+Worker
-      let teamMode = false;
-      let compareMode = false;
-      let debateMode = false;
+      let interactionMode = 'agent'; // 'ask'|'agent'|'team'|'compare'|'debate' — 單一來源，取代原 agentMode/teamMode/compareMode/debateMode 四個独立布林變數
       let _debateRunning = false;
       let _agentStepNode = null;
       const _teamNodes = {}; // id -> { node, bubble, thinkNode, responseNode, charCount, thinkStart, thinkTimer }
@@ -1385,6 +1383,8 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       function resetTransientNodes() {
         _streamNode = null; _agentStepNode = null; _pendingBubble = null; _agentTodosPanel = null;
         _synthNode = null; _orchestratorNode = null; _orchestratorModel = '';
+        _todosPanel = null; _todoChecked = 0;
+        var _atp = document.getElementById('agentTodosPanel'); if (_atp) _atp.style.display = 'none';
         Object.keys(_teamNodes).forEach(function(k){ delete _teamNodes[k]; });
         Object.keys(_debateNodes).forEach(function(k){ delete _debateNodes[k]; });
       }
@@ -1672,7 +1672,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
             _lastUsr.querySelector('.bubble').appendChild(_thumbRow);
           }
         }
-        if (teamMode) {
+        if (interactionMode === 'team') {
             var selModels = getSelectedTeamModels();
             var roundsEl = document.getElementById('teamRoundsSelect');
             var roundsVal = roundsEl ? roundsEl.value : '20';
@@ -1686,14 +1686,16 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
             if (statusBar) statusBar.textContent = tModeLabel;
             return;
         }
-        if (compareMode) {
+        if (interactionMode === 'compare') {
             var cmpSel = getSelectedCompareModels();
-            vscode.postMessage({ type: 'teamSend', prompt: buildPromptWithFiles(text), models: cmpSel, teamExecMode: 'compare', sessionId: _activeChatSessionId });
+            var cmpJudgeEl = document.getElementById('compareJudgeSelect');
+            var cmpJudge = cmpJudgeEl ? cmpJudgeEl.value : '';
+            vscode.postMessage({ type: 'teamSend', prompt: buildPromptWithFiles(text), models: cmpSel, teamExecMode: 'compare', judgeModel: cmpJudge || undefined, sessionId: _activeChatSessionId });
             prompt.value = ''; resizePrompt(); clearFiles(); setRunningState(true);
             if (statusBar) statusBar.textContent = '\uD83C\uDD9A \u6bd4\u8f03\u4e2d\u2026';
             return;
         }
-        if (debateMode) {
+        if (interactionMode === 'debate') {
             var debSel = getSelectedDebateModels();
             var roundsElD = document.getElementById('debateRoundsSelect');
             var roundsValD = roundsElD ? roundsElD.value : '20';
@@ -1711,11 +1713,11 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         var _shadowM = _shadowMSel ? _shadowMSel.value : '';
         // 儲存此 session 使用的模型，切換 tab 時可以恢復
         var _curSess = getActiveSession(); if (_curSess && m) { _curSess.model = m; persistSessionState(); }
-        var _msgType = agentMode ? 'agentSend' : 'send';
+        var _msgType = interactionMode === 'agent' ? 'agentSend' : 'send';
         var _modeSelEl = document.getElementById('modeSelect');
         var _modeSelVal = _modeSelEl ? _modeSelEl.value : 'unknown';
-        dbg('[Send] type=' + _msgType + ' agentMode=' + agentMode + ' modeSelect=' + _modeSelVal + ' model=' + m + ' teamMode=' + teamMode);
-        vscode.postMessage({ type: _msgType, prompt: buildPromptWithFiles(text), model: m, sessionId: _activeChatSessionId, shadowModel: _shadowM || undefined, images: _imgs.length ? _imgs : undefined, _dbgModeSelect: _modeSelVal, _dbgAgentMode: agentMode });
+        dbg('[Send] type=' + _msgType + ' interactionMode=' + interactionMode + ' modeSelect=' + _modeSelVal + ' model=' + m);
+        vscode.postMessage({ type: _msgType, prompt: buildPromptWithFiles(text), model: m, sessionId: _activeChatSessionId, shadowModel: _shadowM || undefined, images: _imgs.length ? _imgs : undefined, _dbgModeSelect: _modeSelVal, _dbgAgentMode: interactionMode === 'agent' });
         prompt.value = ''; resizePrompt(); clearFiles();
         setRunningState(true);
         appendLoadingBubble();
@@ -1862,6 +1864,8 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       document.getElementById('clear').addEventListener('click', function() {
         chat.innerHTML = ''; _streamNode = null; _agentStepNode = null; _pendingBubble = null; _agentTodosPanel = null;
         Object.keys(_teamNodes).forEach(function(k){ delete _teamNodes[k]; }); _synthNode = null; _orchestratorNode = null; _orchestratorModel = '';
+        _todosPanel = null; _todoChecked = 0;
+        var _atpClear = document.getElementById('agentTodosPanel'); if (_atpClear) _atpClear.style.display = 'none';
         saveActiveSessionSnapshot();
         vscode.postMessage({ type: 'clearHistory', sessionId: _activeChatSessionId });
       });
@@ -2655,14 +2659,18 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
 
       var _todoListNode = null;
       function createTeamTodoListBubble() {
-        var node = document.createElement('div'); node.className = 'msg assistant team-todolist-node';
-        var bub = document.createElement('div'); bub.className = 'bubble';
-        var hdr = document.createElement('div'); hdr.className = 'team-todolist-header';
-        hdr.textContent = '\u2705 \u57f7\u884c\u8a08\u756b\uff08ToDo List\uff09';
+        // 外觀套用與固定「任務清單」相同的 .team-todos-panel 卡片樣式
+        var wrap = document.createElement('div'); wrap.className = 'msg';
+        var bub = document.createElement('div'); bub.className = 'team-todos-panel';
+        var hdr = document.createElement('div'); hdr.className = 'team-todos-header';
+        var heading = document.createElement('div'); heading.className = 'todo-heading';
+        var headingIcon = document.createElement('span'); headingIcon.className = 'todo-heading-icon'; headingIcon.textContent = '\u2705';
+        var ttl = document.createElement('span'); ttl.textContent = '\u4efb\u52d9\u6e05\u55ae';
+        heading.appendChild(headingIcon); heading.appendChild(ttl); hdr.appendChild(heading);
         var body = document.createElement('div'); body.className = 'response-body'; body.style.whiteSpace = 'pre-wrap';
-        bub.appendChild(hdr); bub.appendChild(body); node.appendChild(bub);
-        chat.appendChild(node); chat.scrollTop = chat.scrollHeight;
-        _todoListNode = { node: node, body: body };
+        bub.appendChild(hdr); bub.appendChild(body); wrap.appendChild(bub);
+        chat.appendChild(wrap); chat.scrollTop = chat.scrollHeight;
+        _todoListNode = { node: wrap, body: body };
       }
       function appendTeamTodoListChunk(chunk) {
         if (!_todoListNode) return;
@@ -2755,29 +2763,25 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         if (_orchestratorNode.hdr) _orchestratorNode.hdr.textContent = _orchestratorNode.hdr.textContent.replace('\u5206\u914D\u5DE5\u4F5C\u4E2D\u2026', '\u2713 \u5DE5\u4F5C\u5206\u914D\u5B8C\u6210');
       }
 
+      // 團隊任務清單：不再以聊天泡泡呈現，改用與 Agent 模式相同的固定底部面板（#agentTodosPanel），因此外觀完全一致且固定於底部動態長出
       function createTodoPanel(tasks) {
-        var wrap = document.createElement('div'); wrap.className = 'msg';
-        var bub = document.createElement('div'); bub.className = 'team-todos-panel';
-        var hdr = document.createElement('div'); hdr.className = 'team-todos-header';
-        var heading = document.createElement('div'); heading.className = 'todo-heading';
-        var headingIcon = document.createElement('span'); headingIcon.className = 'todo-heading-icon'; headingIcon.textContent = '\u2713';
-        var ttl = document.createElement('span'); ttl.id = 'todosTitle'; ttl.textContent = '\u4efb\u52d9\u6e05\u55ae';
-        heading.appendChild(headingIcon); heading.appendChild(ttl);
-        var count = document.createElement('span'); count.className = 'todo-count'; count.id = 'todosCount'; count.textContent = '0/' + tasks.length + ' \u5df2\u5b8c\u6210';
-        var track = document.createElement('div'); track.className = 'todo-progress-track';
-        var fill = document.createElement('div'); fill.className = 'todo-progress-fill'; fill.id = 'todosFill';
-        track.appendChild(fill); hdr.appendChild(heading); hdr.appendChild(count); hdr.appendChild(track);
-        bub.appendChild(hdr);
+        var panel = document.getElementById('agentTodosPanel');
+        var list = document.getElementById('agTodosList');
+        if (!panel || !list) return;
+        panel.style.display = '';
+        var ttl = document.getElementById('agTodosTitle'); if (ttl) ttl.textContent = '\u4efb\u52d9\u6e05\u55ae';
+        var count = document.getElementById('agTodosCount'); if (count) count.textContent = '0/' + tasks.length + ' \u5df2\u5b8c\u6210';
+        var fill = document.getElementById('agTodosFill'); if (fill) fill.style.width = '0%';
+        list.innerHTML = '';
         for (var i = 0; i < tasks.length; i++) {
           var row = document.createElement('div'); row.className = 'team-todo-item'; row.id = 'todo_item_' + i;
           var st = document.createElement('span'); st.className = 'team-todo-status'; st.textContent = '\u23f3';
           var number = document.createElement('span'); number.className = 'todo-index'; number.textContent = String(i + 1).padStart(2, '0');
           var tk = document.createElement('span'); tk.className = 'team-todo-task'; tk.textContent = tasks[i];
           var wk = document.createElement('span'); wk.className = 'team-todo-worker'; wk.id = 'todo_worker_' + i;
-          row.appendChild(st); row.appendChild(number); row.appendChild(tk); row.appendChild(wk); bub.appendChild(row);
+          row.appendChild(st); row.appendChild(number); row.appendChild(tk); row.appendChild(wk); list.appendChild(row);
         }
-        wrap.appendChild(bub); chat.appendChild(wrap); chat.scrollTop = chat.scrollHeight;
-        _todosPanel = bub; _todoChecked = 0;
+        _todosPanel = list; _todoChecked = 0;
       }
       function updateTodo(idx, status, worker) {
         var row = document.getElementById('todo_item_' + idx); if (!row) return;
@@ -2787,8 +2791,8 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         if (status === 'done') {
           _todoChecked++;
           var total = _todosPanel ? _todosPanel.querySelectorAll('.team-todo-item').length : 0;
-          var count2 = document.getElementById('todosCount'); if (count2) count2.textContent = _todoChecked + '/' + total + ' \u5df2\u5b8c\u6210';
-          var fill2 = document.getElementById('todosFill'); if (fill2) fill2.style.width = (total > 0 ? Math.round(_todoChecked / total * 100) : 0) + '%';
+          var count2 = document.getElementById('agTodosCount'); if (count2) count2.textContent = _todoChecked + '/' + total + ' \u5df2\u5b8c\u6210';
+          var fill2 = document.getElementById('agTodosFill'); if (fill2) fill2.style.width = (total > 0 ? Math.round(_todoChecked / total * 100) : 0) + '%';
         }
       }
 
@@ -3092,10 +3096,8 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           row.dataset.provider = m.provider || inferProviderFromModelId(m.id);
           var cb = document.createElement('input'); cb.type = 'checkbox'; cb.id = 'cmp' + i; cb.value = m.id;
           cb.addEventListener('change', function() {
-            var cbs = document.querySelectorAll('#comparePickerList input[type=checkbox]');
-            var n = 0; cbs.forEach(function(c) { if (c.checked) n++; });
-            var el = document.getElementById('comparePickerCount'); if (el) el.textContent = n + '/5 \u5df2\u9078';
-            cbs.forEach(function(c) { if (!c.checked) c.disabled = n >= 5; });
+            var n = 0; document.querySelectorAll('#comparePickerList input[type=checkbox]').forEach(function(c) { if (c.checked) n++; });
+            var el = document.getElementById('comparePickerCount'); if (el) el.textContent = n + ' \u5df2\u9078';
           });
           var lbl = document.createElement('label'); lbl.htmlFor = 'cmp' + i;
           lbl.className = 'provider-label';
@@ -3103,6 +3105,18 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           lbl.textContent = decorateProviderLabel(m, true);
           row.appendChild(cb); row.appendChild(lbl); list.appendChild(row);
         });
+        // \u8a55\u5206\u88c1\u5224 select\uff1a\u9810\u8a2d\u7a7a\u767d = \u81ea\u52d5\u9078\u7528\u6bd4\u8f03\u6e05\u55ae\u4e2d\u7b2c\u4e00\u500b
+        var judgeSel = document.getElementById('compareJudgeSelect');
+        if (judgeSel) {
+          var prevJudge = judgeSel.value;
+          judgeSel.innerHTML = '<option value="">\u81ea\u52d5\uff08\u6e05\u55ae\u4e2d\u7b2c\u4e00\u500b\uff09</option>';
+          _cmpModels.forEach(function(m) {
+            var opt = document.createElement('option'); opt.value = m.id;
+            opt.textContent = decorateProviderLabel(m, false);
+            judgeSel.appendChild(opt);
+          });
+          if (prevJudge) judgeSel.value = prevJudge;
+        }
       }
       function getSelectedCompareModels() {
         var r = [];

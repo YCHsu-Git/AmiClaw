@@ -3,7 +3,8 @@ import { DEFAULT_COMPACTABLE_TOOLS } from '../context/MicroCompactor';
 import { estimateTokensRough, messageTokenText } from '../context/TokenBudgetManager';
 import { formatCompactSummary } from '../context/HistoryCompactor';
 import { buildWorkspaceDigest, getCurrentContextDepth, fmtSize } from '../context/WorkspaceDigest';
-import { buildAgentSystemPrompt, buildShadowSupervisorPrompt } from '../context/SystemPromptBuilder';
+import { buildAgentSystemPrompt, buildShadowSupervisorPrompt, PermissionMode } from '../context/SystemPromptBuilder';
+import { isAutoPilotActive } from '../autopilot';
 import { AgentCarryover } from './AgentCarryover';
 import { isRefusalResponse, isChoiceConfirmation } from './RefusalDetector';
 import { TaskQueue, QueuedTask } from './TaskQueue';
@@ -891,6 +892,9 @@ export class AgentExecutor {
       }
       // 記錄本次任務描述（第一條 user 訊息，用於筆記 Task 區段）
       this._sessionTaskDescription = userPrompt.slice(0, 400);
+      const permissionMode: PermissionMode = cfg.get<boolean>('agentAutoApproveWrite', false)
+        ? 'yolo'
+        : isAutoPilotActive() ? 'autopilot' : 'manual';
       this._agentMessages.push({
         role: 'system',
         content: buildAgentSystemPrompt({
@@ -902,6 +906,7 @@ export class AgentExecutor {
           longTermMemory: ltm,
           projectRules: projectRules || undefined,
           sessionNotes: sessionNotes || undefined,
+          permissionMode,
         }),
       });
     }
