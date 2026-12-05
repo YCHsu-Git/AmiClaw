@@ -15,8 +15,9 @@ export interface CarryoverState {
   invokedTools:    string[];  // max 12
 }
 
-function cappedPush<T>(arr: T[], val: T, max: number): void {
-  const idx = arr.indexOf(val);
+function cappedPush<T>(arr: T[], val: T, max: number, keyFn?: (v: T) => string): void {
+  // 物件元素用 indexOf 比的是參考，去重永遠失敗（同一個檔案讀十次就佔十格）：提供 keyFn 以內容鍵比較
+  const idx = keyFn ? arr.findIndex(x => keyFn(x) === keyFn(val)) : arr.indexOf(val);
   if (idx !== -1) { arr.splice(idx, 1); }
   arr.push(val);
   if (arr.length > max) { arr.shift(); }
@@ -69,7 +70,7 @@ export class AgentCarryover {
     if (toolName === 'read_file' || toolName === 'read_file_smart') {
       const preview = output.split('\n').slice(0, 4).map(l => l.trim()).filter(Boolean).join(' | ').slice(0, 200);
       const span = args.start_line ? `L${args.start_line}-${args.end_line ?? '∞'}` : (args.head ? `head:${args.head}` : '');
-      cappedPush(this._state.recentReadFiles, { path: String(path), span, preview }, 6);
+      cappedPush(this._state.recentReadFiles, { path: String(path), span, preview }, 6, v => `${v.path}|${v.span}`);
       cappedPush(this._state.verifiedWork, `讀取 ${path}${span ? ' (' + span + ')' : ''}`, 10);
       cappedPush(this._state.recentWorkLog, `read_file: ${path}`, 10);
     } else if (toolName === 'run_command' || toolName === 'run_terminal') {

@@ -10,6 +10,8 @@ export interface QueuedTask {
   recordToShortTerm?: boolean;
   waTriggered?: boolean;
   shadowModelOverride?: string;
+  /** 排入佇列當下所屬的 session：出隊時要回到該 session 執行，而不是當下「顯示中」的那個 */
+  sessionId?: string;
   meta?: Record<string, unknown>;
 }
 

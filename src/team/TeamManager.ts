@@ -1,7 +1,7 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { URL } from 'url';
-import { TEAM_COLORS, TEAM_COLORS_MANAGER, isOllamaModel, getWorkerDisplay, type TeamHistoryEntry, type TeamManagerChatMessage } from './TeamShared';
+import { TEAM_COLORS, TEAM_COLORS_MANAGER, isOllamaModel, isApproved, getWorkerDisplay, type TeamHistoryEntry, type TeamManagerChatMessage } from './TeamShared';
 import { scanWorkspaceForTeam, buildBatchedInitHistory, buildCopilotBatchCtx } from './TeamWorkspaceScanner';
 import { teamContextTimestamp, appendTeamContext } from './TeamContextStore';
 import { teamCallModel, type TeamCallModelDeps } from './TeamCallModel';
@@ -249,7 +249,7 @@ export class TeamManager {
       const numCopilotTasks = Math.max(effectiveWorkers.length * 2, 4);
       const cAvailWorkerNames = effectiveWorkers.map(m => getDisplay(m)).join(', ');
       const planPrompt = `你是 AI 工作協調員。請分析下面的任務，拆分成 ${numCopilotTasks} 個細緻子任務。\n可用助手（依名稱指派）：${cAvailWorkerNames}\n\n${wsContext}\n\n【任務】\n${prompt}\n\n只回傳 JSON（不含說明文字），格式範例：\n{"assignments":[\n  {"index":0,"task":"子任務描述","preferred_model":"助手名稱片段(可省略)","deps":[]},\n  {"index":1,"task":"子任務描述","deps":[0]}\n]}\ndeps: 依賴的前置任務索引陣列（空=立即可執行）。preferred_model: 適合的助手名稱片段（可省略）。`;
-      interface CAssignItem { index: number; task: string; deps: number[]; preferred_model?: string; _taken: boolean; _done: boolean; _retries: number; }
+      interface CAssignItem { index: number; task: string; deps: number[]; preferred_model?: string; _taken: boolean; _done: boolean; _retries: number; _failed?: boolean; }
       let assignments: CAssignItem[] = [{ index: 0, task: prompt, deps: [], _taken: false, _done: false, _retries: 0 }];
       try {
         const planText = await this.copilotStream(
@@ -316,16 +316,28 @@ export class TeamManager {
               this._panel.webview.postMessage({ type: 'teamOrchestratorChunk', chunk: `\n⚠️ 任務#${taskItem.index} 失敗，排入第 ${taskItem._retries} 次重試...\n` });
             } else {
               taskItem._done = true;
+              taskItem._failed = true;
               results.push({ model: displayName, response: `錯誤: ${msg}` });
               this._panel.webview.postMessage({ type: 'teamOrchestratorChunk', chunk: `\n❌ 任務#${taskItem.index} 已達重試上限，跳過。\n` });
             }
           }
           this._panel.webview.postMessage({ type: 'teamMemberEnd', id });
           if (taskItem._done) {
-            this._panel.webview.postMessage({ type: 'teamTodoDone', idx: taskItem.index });
+            this._panel.webview.postMessage({ type: 'teamTodoDone', idx: taskItem.index, failed: !!taskItem._failed });
           }
         }
       }));
+
+      // 依賴的任務失敗 / 從未完成而一直沒被執行的任務：先前在 Copilot 協調路徑被靜默丟掉（Ollama 路徑才有回報），
+      // 使用者看不到該項、綜合結論也不知道少了這部分
+      if (!this._teamCancel) {
+        for (const t of assignments.filter(a => !a._done)) {
+          t._done = true; t._failed = true;
+          results.push({ model: orchestratorDisplay, response: `[任務#${t.index} 因依賴任務未完成而跳過]` });
+          this._panel.webview.postMessage({ type: 'teamTodoDone', idx: t.index, failed: true });
+          this._panel.webview.postMessage({ type: 'teamOrchestratorChunk', chunk: `\n⛔ 任務#${t.index}（${t.task.slice(0, 30)}）因前置任務未完成而跳過。\n` });
+        }
+      }
 
       if (this._teamCancel) { this._panel.webview.postMessage({ type: 'teamEnd' }); return; }
 
@@ -479,7 +491,8 @@ export class TeamManager {
 
           try {
             const response = await this.runWorkerDiscussion(
-              getWorkerModel(model), ollamaReviewFn, getWorkerUrl(model), activeItem.task, id, color, roundsNum,
+              // 傳「完整編碼的模型 id」（含伺服器 URL）：ollamaCall 內會 decode；先前傳剝掉 URL 的裸名稱，多伺服器時所有 worker 都打到第一台
+              model, ollamaReviewFn, getWorkerUrl(model), activeItem.task, id, color, roundsNum,
               ollamaCall
             );
             activeItem.status = 'done';
@@ -500,14 +513,14 @@ export class TeamManager {
           }
           this._panel.webview.postMessage({ type: 'teamMemberEnd', id });
           if (activeItem.status === 'done' || activeItem.status === 'failed') {
-            this._panel.webview.postMessage({ type: 'teamTodoDone', idx: activeItem.index });
+            this._panel.webview.postMessage({ type: 'teamTodoDone', idx: activeItem.index, failed: activeItem.status === 'failed' });
           }
         }
 
         for (const t of tTasks.filter(t => t.status === 'pending')) {
           t.status = 'failed';
           results.push({ model: thinkModel, response: `[任務#${t.index} 因依賴任務未完成而跳過]` });
-          this._panel.webview.postMessage({ type: 'teamTodoDone', idx: t.index });
+          this._panel.webview.postMessage({ type: 'teamTodoDone', idx: t.index, failed: true });
           this._panel.webview.postMessage({ type: 'teamOrchestratorChunk', chunk: `\n⛔ 任務#${t.index}（${t.task.slice(0, 30)}）因前置任務未完成而跳過。\n` });
         }
 
@@ -1342,7 +1355,7 @@ export class TeamManager {
     this._teamCancel = false;
 
     const _readUnderstandMsg =
-      `請仔細閱讀以上工作區所有原始碼，然後簡要說明：\n` +
+      `以上只提供工作區的「檔案路徑清單」（沒有原始碼內容）。請依檔名與目錄結構推測專案架構，並明確標示哪些是推測、哪些需要實際讀檔確認，然後簡要說明：\n` +
       `1. 你理解了哪些主要模組？（列出檔案路徑）\n` +
       `2. 現有程式碼的架構為何？\n` +
       `3. 針對以下需求，你認為最相關的檔案與入口點為何？\n\n需求：${prompt}`;
@@ -1455,7 +1468,7 @@ export class TeamManager {
         managerHist.push({ role: 'user', content: _planReviewMsg });
         managerHist.push({ role: 'assistant', content: _planReviewResp });
         this._panel.webview.postMessage({ type: 'teamOrchestratorEnd' });
-        _approvedDiscPlan = _planReviewResp.includes('[APPROVED]')
+        _approvedDiscPlan = isApproved(_planReviewResp)
           ? `【已核准的實作計劃】\n${_discSummary}`
           : `【討論計劃（主管要求修改）】\n${_planReviewResp}\n\n【原始討論】\n${_discSummary}`;
       }
@@ -1514,7 +1527,7 @@ export class TeamManager {
       managerHist.push({ role: 'user', content: reviewMsg });
       managerHist.push({ role: 'assistant', content: reviewResp });
       this._panel.webview.postMessage({ type: 'teamOrchestratorEnd' });
-      approved = reviewResp.includes('[APPROVED]');
+      approved = isApproved(reviewResp);
       if (!approved) { managerFeedback = reviewResp; }
     }
     if (this._teamCancel) { this._panel.webview.postMessage({ type: 'teamEnd' }); return; }
@@ -1709,7 +1722,7 @@ ${lastResponse}
           (chunk) => { if (!this._teamCancel) this._panel.webview.postMessage({ type: 'teamRoundReviewChunk', id, chunk }); }
         );
       } catch { /* accept current response on error */ }
-      const approved = reviewText.includes('[APPROVED]') || reviewText.trim() === '';
+      const approved = isApproved(reviewText) || reviewText.trim() === '';
       this._panel.webview.postMessage({ type: 'teamRoundDone', id, approved });
       if (approved && round >= 2) { break; }
 

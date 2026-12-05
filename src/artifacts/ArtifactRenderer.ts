@@ -46,7 +46,11 @@ export function renderMarkdown(md: string, _opts?: ArtifactRenderOptions): strin
       // Inline code
       processed = processed.replace(/`([^`]+)`/g, '<code style="background:rgba(128,128,128,0.1);padding:2px 6px;border-radius:3px;font-family:monospace;font-size:0.9em;">$1</code>');
       // Links
-      processed = processed.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" style="color:var(--vscode-textLink-foreground,#4fc1ff);">$1</a>');
+      // 只允許 http(s) / mailto 連結：先前 href 直接帶入，`[x](javascript:...)` 會變成可執行的連結
+      processed = processed.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m: string, label: string, href: string) =>
+        /^(https?:\/\/|mailto:)/i.test(href.trim().replace(/&amp;/g, '&'))
+          ? `<a href="${href.replace(/"/g, '&quot;')}" style="color:var(--vscode-textLink-foreground,#4fc1ff);">${label}</a>`
+          : label);
       return `<p>${processed}</p>`;
     })
     .join('\n');
@@ -135,8 +139,8 @@ export function renderCode(code: string, language: string = 'text', opts?: Artif
   return `
     <div style="position:relative;background:rgba(0,0,0,0.15);border:1px solid rgba(128,128,128,0.12);border-radius:6px;overflow:hidden;">
       <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;background:rgba(128,128,128,0.08);border-bottom:1px solid rgba(128,128,128,0.1);font-size:11px;color:rgba(128,128,128,0.8);">
-        <span>${lang}</span>
-        <button class="copy-btn" style="background:none;border:none;padding:2px 6px;cursor:pointer;color:inherit;opacity:0.6;border-radius:3px;" onclick="navigator.clipboard.writeText(\`${escapeHtml(code).replace(/`/g, '\\`')}\`).then(() => this.textContent='✓')">📋</button>
+        <span>${escapeHtml(lang)}</span>
+        <button class="copy-btn" data-copy="${escapeHtml(code).replace(/"/g, '&quot;')}" style="background:none;border:none;padding:2px 6px;cursor:pointer;color:inherit;opacity:0.6;border-radius:3px;">📋</button>
       </div>
       <pre style="margin:0;padding:10px 12px;overflow-x:auto;font-family:Consolas,'Courier New',monospace;font-size:0.85em;line-height:1.5;"><code>${highlighted}</code></pre>
     </div>

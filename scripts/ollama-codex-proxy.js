@@ -169,7 +169,20 @@ async function handleModels(req, res) {
 }
 
 function proxyRequest(req, res) {
-  const upstreamUrl = new URL(req.url || '/', targetBase);
+  // 只轉發到 targetBase：`new URL(req.url, base)` 遇到 `//evil.com/x` 或 absolute-form（`http://evil.com/x`）時會改指向任意主機，
+  // 並把原始 Authorization 一起送出去（SSRF + 憑證外洩）
+  let upstreamUrl;
+  try {
+    const rawPath = req.url || '/';
+    if (!rawPath.startsWith('/') || rawPath.startsWith('//')) { throw new Error('invalid request target'); }
+    upstreamUrl = new URL(rawPath, targetBase);
+    if (upstreamUrl.origin !== new URL(targetBase).origin) { throw new Error('cross-origin target rejected'); }
+  } catch (e) {
+    const body = JSON.stringify({ error: 'Bad request target' });
+    res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) });
+    res.end(body);
+    return;
+  }
   const client = getClient(upstreamUrl);
   const proxyHeaders = {
     ...req.headers,
@@ -186,8 +199,13 @@ function proxyRequest(req, res) {
       (upstreamRes) => {
         res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
         upstreamRes.pipe(res);
+        // 上游中途斷線：沒有處理會讓 proxy 掛住或丟出未處理的錯誤
+        upstreamRes.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
+        upstreamRes.on('aborted', () => { try { res.destroy(); } catch { /* ignore */ } });
       }
     );
+    // 客戶端先中止：同步取消上游請求（否則上游的生成會一直跑到結束）
+    res.on('close', () => { if (!res.writableEnded) { upstreamReq.destroy(); } });
 
     upstreamReq.on('error', (error) => {
       const body = JSON.stringify({ error: error.message });

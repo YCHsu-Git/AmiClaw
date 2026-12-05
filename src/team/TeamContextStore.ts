@@ -29,15 +29,22 @@ export async function appendTeamContext(
   entryMarkdown: string,
   existingContent?: string
 ): Promise<void> {
-  let prefix: string;
-  if (existingContent !== undefined) {
-    prefix = existingContent ? `${existingContent}\n\n---\n\n` : '';
-  } else {
-    try {
-      prefix = Buffer.from(await vscode.workspace.fs.readFile(vscode.Uri.file(ctxPath))).toString('utf-8').trim() + '\n\n---\n\n';
-    } catch {
-      prefix = '';
-    }
+  // 一律在寫入當下重新讀檔：先前 discussion / manager 用「掃描時的記憶體快取」，
+  // 討論進行期間使用者（或其他程序）對 teamscontext.md 的編輯會被舊內容整個覆蓋。
+  // 磁碟讀不到時才退回呼叫端提供的快取。
+  let existing = '';
+  try {
+    existing = Buffer.from(await vscode.workspace.fs.readFile(vscode.Uri.file(ctxPath))).toString('utf-8').trim();
+  } catch {
+    existing = (existingContent ?? '').trim();
   }
-  await vscode.workspace.fs.writeFile(vscode.Uri.file(ctxPath), Buffer.from(prefix + entryMarkdown, 'utf-8'));
+  let combined = (existing ? `${existing}\n\n---\n\n` : '') + entryMarkdown;
+  // 檔案只增不減會讓每次掃描都把越來越大的紀錄塞進所有 worker：超過上限時丟掉最舊的區段
+  const MAX_FILE_CHARS = 200_000;
+  if (combined.length > MAX_FILE_CHARS) {
+    const sections = combined.split('\n\n---\n\n');
+    while (sections.length > 1 && sections.join('\n\n---\n\n').length > MAX_FILE_CHARS) { sections.shift(); }
+    combined = sections.join('\n\n---\n\n');
+  }
+  await vscode.workspace.fs.writeFile(vscode.Uri.file(ctxPath), Buffer.from(combined, 'utf-8'));
 }

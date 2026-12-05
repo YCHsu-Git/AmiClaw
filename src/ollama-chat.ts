@@ -494,6 +494,7 @@ export class OllamaChatPanel {
         clearAgentTodos: () => this._tools.clearAgentTodos(),
         recordAuditEntry: (tool, args, error) => this._tools.recordAuditEntry(tool, args, error),
         expandFileMentions: (p) => this._queryEngine.expandFileMentions(p),
+        activateSession: (sessionId) => this.switchChatSession(sessionId),
         getSessionNotes: (sessionId) => loadSessionNotes(sessionId),
         onSessionNotesUpdate: (notes, sessionId) => saveSessionNotes(notes, sessionId),
         notifyWaOwner: (text) => this._wa.notifyOwner(text),
@@ -861,7 +862,7 @@ export class OllamaChatPanel {
                 const cfgSC = vscode.workspace.getConfiguration('amiAiClaw');
                 const urlSC = getOllamaUrls(cfgSC)[0] ?? 'http://localhost:11434'; // 先前讀不存在的 `ollamaUrls`，/doctor 永遠顯示錯誤的 URL
                 const modelSC = cfgSC.get<string>('model') ?? '（未設定）';
-                const toolCount = 60; // ToolRegistry 常數
+                const toolCount = (await import('./tools/ToolRegistry')).ALL_TOOLS.length; // 先前寫死 60，與實際工具數不符
                 const lines = [
                   '## 🩺 AmiClaw Doctor',
                   `- **Ollama URL**: ${urlSC}`,
@@ -889,10 +890,16 @@ export class OllamaChatPanel {
                 this.showAuditLog();
                 break;
               case 'compact': {
-                // 壓縮：清除舊對話，只保留最近 10 則
-                const hist = this._chatHistory.slice(-10);
-                this._chatHistory.splice(0, this._chatHistory.length, ...hist);
-                this._panel.webview.postMessage({ type: 'assistant', text: `🗜️ 對話歷史已壓縮，保留最近 ${hist.length} 則訊息。` });
+                // 真正的摘要壓縮：舊版只是硬砍到最後 10 則（沒有摘要，早期內容直接消失）
+                this.switchChatSession(message.sessionId);
+                this._panel.webview.postMessage({ type: 'assistant', text: '🗜️ 正在摘要壓縮對話歷史…' });
+                try {
+                  const askChanged = await this._queryEngine.compactNow();
+                  const agentChanged = await this._agentExecutor.compactNow();
+                  this._panel.webview.postMessage({ type: 'assistant', text: askChanged || agentChanged ? '✅ 已將較舊的對話壓縮為摘要，最近的訊息原樣保留。' : 'ℹ️ 目前對話太短，不需要壓縮。' });
+                } catch (e) {
+                  this._panel.webview.postMessage({ type: 'assistant', text: '❌ 壓縮失敗：' + (e instanceof Error ? e.message : String(e)) });
+                }
                 break;
               }
               case 'wa':
@@ -1007,6 +1014,16 @@ export class OllamaChatPanel {
             await this.saveLongTermMemory(message.ltm as string);
             this._panel.webview.postMessage({ type: 'memorySaved' });
             break;
+          case 'saveTextFile': {
+            // 通用「另存新檔」：webview 無法自行觸發下載，內容由 host 寫入使用者選定的位置
+            const stName = String(message.filename ?? 'export.txt').replace(/[/\\?%*:|"<>]/g, '_');
+            const stUri = await vscode.window.showSaveDialog({ defaultUri: vscode.Uri.file(stName) });
+            if (stUri) {
+              await vscode.workspace.fs.writeFile(stUri, Buffer.from(String(message.content ?? ''), 'utf-8'));
+              this._panel.webview.postMessage({ type: 'exportDone', path: stUri.fsPath });
+            }
+            break;
+          }
           case 'exportChat': {
             // 將指定 session 的 _chatHistory 存檔
             const exportSid = (message.sessionId as string) || this._activeSessionId;

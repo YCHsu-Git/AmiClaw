@@ -21,12 +21,26 @@ import { TeamHistoryEntry } from './TeamShared';
 
 /** 即使路徑匹配也跳過的二進位 / 非原始碼副檔名。 */
 const SKIP_EXT = new Set([
-  '.png', '.jpg', '.jpeg', '.gif', '.ico', '.svg', '.woff', '.woff2', '.ttf', '.eot',
-  '.vsix', '.zip', '.tar', '.gz', '.exe', '.dll', '.pdf', '.db', '.sqlite', '.lock',
+  '.png', '.jpg', '.jpeg', '.gif', '.ico', '.svg', '.bmp', '.webp', '.woff', '.woff2', '.ttf', '.eot',
+  '.vsix', '.zip', '.tar', '.gz', '.7z', '.rar', '.exe', '.dll', '.so', '.dylib', '.a', '.lib', '.pdf', '.db', '.sqlite', '.lock',
+  // 韌體 / 編譯產物 / 二進位：先前沒排除，整個檔案（可能數 GB）會被讀進記憶體
+  '.bin', '.o', '.obj', '.efi', '.rom', '.fd', '.img', '.iso', '.map', '.jar', '.class', '.pyc', '.mp3', '.mp4', '.wav', '.mov',
 ]);
 
+/** 可能含機密的檔案：不可送給模型（尤其是遠端的 Copilot） */
+const SECRET_FILE_RE = /(^|\/)(\.env(\..*)?|.*\.(pem|key|pfx|p12|keystore)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|\.npmrc|\.pypirc|credentials(\.json)?|secrets?(\.[a-z]+)?)$/i;
+
+/** 單一檔案超過此大小就整個略過（先不讀入記憶體） */
+const MAX_FILE_BYTES = 256 * 1024;
+
+/** 所有批次納入的字元總預算：先前沒有上限，2000 檔 × 15K ≈ 3000 萬字元會塞進每個 worker 的歷史 */
+const TOTAL_BUDGET_CHARS = 400_000;
+
+/** teamscontext.md 注入的字元上限（保留尾端，也就是最新的討論紀錄） */
+const TEAMS_CTX_MAX_CHARS = 20_000;
+
 /** findFiles 排除的目錄 glob。 */
-const SKIP_DIRS = '{**/node_modules/**,**/.git/**,**/out/**,**/dist/**,**/build/**,**/.vscode-test/**,**/coverage/**}';
+const SKIP_DIRS = '{**/node_modules/**,**/.git/**,**/out/**,**/dist/**,**/build/**,**/.vscode-test/**,**/coverage/**,**/.venv/**,**/venv/**,**/__pycache__/**,**/.amiclaw/**,**/.idea/**,**/.next/**,**/target/**}';
 
 /** findFiles 上限。 */
 const FIND_LIMIT = 2000;
@@ -55,6 +69,8 @@ export interface TeamWorkspaceScan {
   readCount: number;
   /** 共用基礎 context（工作區路徑 + teamscontext + 檔案清單）。 */
   baseCtx: string;
+  /** 是否因為 findFiles 上限 / 總字元預算而沒有納入全部檔案 */
+  truncated: boolean;
 }
 
 /**
@@ -70,22 +86,38 @@ export async function scanWorkspaceForTeam(): Promise<TeamWorkspaceScan> {
   try {
     const tcBytes = await vscode.workspace.fs.readFile(vscode.Uri.file(teamsCtxPath));
     teamsCtxContent = Buffer.from(tcBytes).toString('utf-8').trim();
+    if (teamsCtxContent.length > TEAMS_CTX_MAX_CHARS) {
+      teamsCtxContent = '…（較早的討論紀錄已省略）\n' + teamsCtxContent.slice(-TEAMS_CTX_MAX_CHARS);
+    }
   } catch { /* 不存在則略過 */ }
 
   const allUris = await vscode.workspace.findFiles('**/*', SKIP_DIRS, FIND_LIMIT);
   allUris.sort((a, b) => a.fsPath.localeCompare(b.fsPath));
-  const filteredUris = allUris.filter(uri => !SKIP_EXT.has(path.extname(uri.fsPath).toLowerCase()));
-  const allRelPaths = filteredUris.map(uri => path.relative(wsRoot, uri.fsPath).replace(/\\/g, '/'));
-  const fileListBlock = `【工作區檔案清單（${allRelPaths.length} 個）】\n${allRelPaths.map(p => `  - ${p}`).join('\n')}`;
+  const filteredUris = allUris.filter(uri => !SKIP_EXT.has(path.extname(uri.fsPath).toLowerCase()) && !SECRET_FILE_RE.test(uri.fsPath.replace(/\\/g, '/')));
+  // multi-root：findFiles 會跨所有 folder，必須以「所屬 folder」為基準算相對路徑，否則第二個 folder 的檔案會變成 ../b/x.ts
+  const relOf = (uri: vscode.Uri): string => {
+    const wf = vscode.workspace.getWorkspaceFolder(uri);
+    if (wf && wsFolders.length > 1) { return `${wf.name}/${path.relative(wf.uri.fsPath, uri.fsPath).replace(/\\/g, '/')}`; }
+    return path.relative(wf ? wf.uri.fsPath : wsRoot, uri.fsPath).replace(/\\/g, '/');
+  };
+  const allRelPaths = filteredUris.map(relOf);
+  let truncated = allUris.length >= FIND_LIMIT;   // findFiles 達上限：結果是任意子集
+  const fileListBlock = `【工作區檔案清單（${allRelPaths.length} 個${truncated ? `，已達 ${FIND_LIMIT} 個上限，清單不完整` : ''}）】\n${allRelPaths.map(p => `  - ${p}`).join('\n')}`;
 
   const batches: string[][] = [];
   let curBatch: string[] = [];
   let curBatchBytes = 0;
   let totalBytes = 0;
   for (const uri of filteredUris) {
-    const rel = path.relative(wsRoot, uri.fsPath).replace(/\\/g, '/');
+    const rel = relOf(uri);
+    if (totalBytes >= TOTAL_BUDGET_CHARS) { truncated = true; break; }
     try {
+      // 先 stat：過大的檔案不讀入記憶體
+      const st = await vscode.workspace.fs.stat(uri);
+      if (st.size > MAX_FILE_BYTES) { continue; }
       const bytes = await vscode.workspace.fs.readFile(uri);
+      // 含 NUL 位元組 = 二進位檔（副檔名清單不可能列舉完）
+      if (bytes.subarray(0, 8000).includes(0)) { continue; }
       let text = Buffer.from(bytes).toString('utf-8');
       if (text.length > MAX_FILE) { text = text.slice(0, MAX_FILE) + `\n...（${rel} 已截斷，僅顯示前段）`; }
       const entry = `### ${rel}\n\`\`\`\n${text}\n\`\`\``;
@@ -103,11 +135,12 @@ export async function scanWorkspaceForTeam(): Promise<TeamWorkspaceScan> {
 
   const baseCtx = [
     `【工作區路徑】${wsRoot}`,
+    truncated ? `⚠️ 工作區檔案過多：僅納入前 ${Math.round(totalBytes / 1024)}KB 的原始碼，其餘請以 read_file / search 工具查閱。` : '',
     teamsCtxContent ? `【teamscontext.md — 先前討論紀錄】\n${teamsCtxContent}` : '',
     fileListBlock,
   ].filter(Boolean).join('\n\n');
 
-  return { wsRoot, teamsCtxPath, teamsCtxContent, allRelPaths, batches, totalBytes, readCount, baseCtx };
+  return { wsRoot, teamsCtxPath, teamsCtxContent, allRelPaths, batches, totalBytes, readCount, baseCtx, truncated };
 }
 
 /**

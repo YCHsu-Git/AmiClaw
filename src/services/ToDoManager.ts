@@ -121,6 +121,8 @@ export class ToDoManager {
       if (stat.isFile()) {
         const content = fs.readFileSync(this._queueFilePath, 'utf-8');
         const parsed = JSON.parse(content) as ToDoQueueData;
+        // 檔案可能被手動編輯 / 損毀成非預期的形狀：沒有 tasks 陣列就退回空隊列，否則後續每個 .tasks.find / .push 都會丟例外
+        if (!parsed || !Array.isArray(parsed.tasks)) { throw new Error('invalid queue shape'); }
         this._queue = parsed;
         this.log(`已載入隊列：${this._queue.tasks.length} 個任務`);
       }
@@ -353,6 +355,8 @@ export class ToDoManager {
    * @param partial 部分內容（append 到 response）
    * @param completed 是否完成
    */
+  private _progressSaveTimer?: NodeJS.Timeout;
+
   async updateTaskProgress(taskId: string, partial?: string, completed = false): Promise<void> {
     const task = this._queue.tasks.find(t => t.id === taskId);
     if (!task) {
@@ -371,7 +375,15 @@ export class ToDoManager {
     }
 
     task.lastHeartbeat = Date.now();
-    await this.saveQueue();
+    if (completed) {
+      if (this._progressSaveTimer) { clearTimeout(this._progressSaveTimer); this._progressSaveTimer = undefined; }
+      await this.saveQueue();
+    } else {
+      // 串流中的每個 chunk 都同步重寫整個 JSON 檔太浪費：合併為 1 秒一次
+      if (!this._progressSaveTimer) {
+        this._progressSaveTimer = setTimeout(() => { this._progressSaveTimer = undefined; void this.saveQueue(); }, 1000);
+      }
+    }
     this.notifyStatusChanged(task);
   }
 

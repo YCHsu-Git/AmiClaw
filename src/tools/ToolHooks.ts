@@ -70,8 +70,10 @@ export function createAuditHook(
 ): ToolHook {
   return {
     hookName: 'audit',
-    afterTool(toolName, args) {
-      audit.push({ ts: Date.now(), session: getSession(), tool: toolName, argsSnippet: summarizeToolArgsForAudit(args), error: false });
+    afterTool(toolName, args, result) {
+      // 工具以「回傳錯誤字串」表示失敗（❌ / 錯誤：）時也要標成 error，先前只有丟例外才會標記，稽核紀錄看起來全部成功
+      const failed = typeof result === 'string' && (result.startsWith('❌') || /^錯誤[:：]/.test(result));
+      audit.push({ ts: Date.now(), session: getSession(), tool: toolName, argsSnippet: summarizeToolArgsForAudit(args), error: failed });
       return undefined;
     },
     onToolFailure(toolName, args) {

@@ -10,8 +10,24 @@ export type AuditEntry = {
   error: boolean;
 };
 
+const SENSITIVE_KEY_RE = /(token|password|passwd|secret|authorization|api[_-]?key|access[_-]?key|private[_-]?key|credential|cookie)/i;
+
+/**
+ * 稽核紀錄用的參數摘要：敏感欄位（token / password / authorization…）遮罩。
+ * 先前直接 JSON.stringify 取前 120 字，whatsapp_save_credentials 的 access_token、http_request 的 Authorization header
+ * 都會被明文寫進 globalState。
+ */
 export function summarizeToolArgsForAudit(args: Record<string, unknown>): string {
-  return JSON.stringify(args).slice(0, 120);
+  const mask = (v: unknown, depth = 0): unknown => {
+    if (v === null || typeof v !== 'object' || depth > 3) { return v; }
+    if (Array.isArray(v)) { return v.map(x => mask(x, depth + 1)); }
+    const out: Record<string, unknown> = {};
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+      out[k] = SENSITIVE_KEY_RE.test(k) ? '***' : mask(val, depth + 1);
+    }
+    return out;
+  };
+  return JSON.stringify(mask(args)).slice(0, 120);
 }
 
 /**

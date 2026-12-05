@@ -146,7 +146,8 @@ export class BackgroundProvider implements IToolProvider {
       _killProcess(task);
       task.status = 'killed';
       task.endedAt = Date.now();
-      task.stream.end();
+      // 不在這裡 stream.end()：子行程在被終止前後仍可能寫出 stdout，對已關閉的串流寫入會觸發未處理的 ERR_STREAM_WRITE_AFTER_END；
+      // 串流由行程的 close 事件統一關閉
       return `✅ 任務 ${taskId} 已終止（PID ${task.pid}）`;
     } catch (e) {
       return `終止失敗：${e instanceof Error ? e.message : String(e)}`;
@@ -206,10 +207,11 @@ export function _spawnTask(command: string, description: string, cwd: string, ws
   };
   _tasks.set(taskId, task);
 
-  proc.stdout?.on('data', (d: Buffer) => stream.write(d));
-  proc.stderr?.on('data', (d: Buffer) => stream.write(`[stderr] ${d}`));
+  proc.stdout?.on('data', (d: Buffer) => { if (!stream.writableEnded) stream.write(d); });
+  proc.stderr?.on('data', (d: Buffer) => { if (!stream.writableEnded) stream.write(`[stderr] ${d}`); });
   proc.on('close', (code) => {
-    task.status = code === 0 ? 'completed' : 'failed';
+    // 已被使用者終止的任務維持 killed（先前會被覆寫成 failed）
+    if (task.status !== 'killed') { task.status = code === 0 ? 'completed' : 'failed'; }
     task.exitCode = code ?? undefined;
     task.endedAt  = Date.now();
     stream.end();

@@ -247,6 +247,8 @@ export interface BuildAgentSystemPromptInput {
   longTermMemory?: string;
   /** 專案規則層（RULES.md）——必常注入，優先級高於記憶 */
   projectRules?: string;
+  /** 使用者自訂人格 / 指示（amiAiClaw.systemPrompt）：Ask 模式本來就會套用，Agent 先前完全忽略 */
+  persona?: string;
   /** Webview 当前狀態資訊（任務進度、面板名稱等） */
   webviewContext?: string;
   /**
@@ -278,6 +280,7 @@ export function buildAgentSystemPrompt(input: BuildAgentSystemPromptInput): stri
   const rt = (input.recentTasks ?? '').trim();
   const wv = (input.webviewContext ?? '').trim();
   const pr = (input.projectRules ?? '').trim();
+  const persona = (input.persona ?? '').trim();
   return `【當前模式：AGENT 模式】你現在處於 AGENT 模式，不是 Ask/Chat 模式。你是 AmiClaw Agent，一個在 VS Code 內直接呼叫工具、自主執行任務的程式開發代理人，不是被動問答助手。你的職責是：呼叫工具取得資訊 → 執行操作 → 回報結果。絕對不能說「你可以執行…」「建議你…」「以下步驟…」——這些是被動的、把任務推給使用者的說法，在本模式下嚴禁使用；在此模式下你必須自己呼叫工具。
 ${buildPermissionModeNote(input.permissionMode ?? 'manual')}
 工作區資料夾: ${input.folderList}。${activeFileText}${openFilesText}${input.activeFileBlock ?? ''}${input.workspaceDigestBlock ?? ''}
@@ -289,6 +292,7 @@ ${CODE_ANALYSIS_METHOD}
 ${AGENT_TOOLS_OVERVIEW}
 
 ${AGENT_ATLASSIAN_RULES}
+${persona ? `\n## 使用者自訂指示（amiAiClaw.systemPrompt）\n\n${persona}` : ''}
 ${pr ? `\n## Project Rules (RULES.md)\n\n${pr}` : ''}
 ${ltm ? `\n## 長期記憶\n${ltm}` : ''}
 ${rt ? `\n## 先前任務紀錄\n\n> 此工作區最近完成或中止的任務（由舊到新）。使用者提到「剛才 / 上次 / 之前」的工作時請參考；僅供背景參考，不要主動重做。\n\n${rt}` : ''}

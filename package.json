@@ -20,7 +20,7 @@
     "package": "node -e \"require('fs').mkdirSync('./dist',{recursive:true})\" && npx vsce package --out ./dist/amiclaw.vsix",
     "check:unused": "knip",
     "health": "node scripts/health-check.js",
-    "test": "npm run compile && node --test src/webview/WebviewRenderer.test.js src/services/TaskHistory.test.js src/autopilot/AutoPilotPolicy.test.js src/chat/Amnesia.test.js src/Reliability.test.js src/webview/Inline.test.js",
+    "test": "npm run compile && node --test src/webview/WebviewRenderer.test.js src/services/TaskHistory.test.js src/autopilot/AutoPilotPolicy.test.js src/chat/Amnesia.test.js src/Reliability.test.js src/webview/Inline.test.js src/Round3.test.js",
     "test:webview": "npm run compile && node --test src/webview/WebviewRenderer.test.js"
   },
   "devDependencies": {
@@ -426,6 +426,11 @@
             "items": { "type": "string" },
             "default": [],
             "description": "允許透過 WhatsApp 觸發 Agent 的號碼白名單（不含 + 號，例如 \"886912345678\"）。空陣列表示只接受本人（自己的號碼 / Note-to-self）觸發，不接受任何其他號碼。"
+          },
+          "amiAiClaw.waAgentAutoApproveShell": {
+            "type": "boolean",
+            "default": true,
+            "description": "WhatsApp 觸發的 Agent 是否自動核准 shell / 指令類工具（run_command、run_python、git_commit、http POST 等）。預設 true（人不在電腦前也能完成任務）。若擔心遠端指令或 prompt injection 取得 shell，請關閉：這類操作會改為在桌面彈出核准對話框。read / write 類不受影響；delete 本來就一律需要確認。"
           },
           "amiAiClaw.waAgentModel": {
             "type": "string",

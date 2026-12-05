@@ -229,7 +229,11 @@ export class ToolPolicies {
     const alwaysConfirmList = pcfg.get<string[]>('toolAlwaysConfirm') ?? [];
     const forceConfirm = toolName ? alwaysConfirmList.includes(toolName) : false;
 
-    if (this._cb.isWaAgentMode() && !forceConfirm && category !== 'delete') {
+    // WhatsApp 遠端觸發的 Agent 預設自動核准（人不在電腦前）。shell / 指令類可用 waAgentAutoApproveShell 關閉：
+    // 關閉後這類操作會回到桌面核准對話框（需要有人在電腦前），避免 prompt injection 直接取得遠端 shell
+    const waShellAllowed = pcfg.get<boolean>('waAgentAutoApproveShell', true);
+    const isShellLike = category === 'run' || category === 'shell';
+    if (this._cb.isWaAgentMode() && !forceConfirm && category !== 'delete' && (waShellAllowed || !isShellLike)) {
       this._cb.log(`WA agent: auto-allow tool category=${category} tool=${toolName || '(none)'}`);
       return Promise.resolve(true);
     }

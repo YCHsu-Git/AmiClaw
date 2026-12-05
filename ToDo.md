@@ -76,6 +76,19 @@
 - 行為變化需留意：(1) 啟動事件改為 `onStartupFinished`（略晚於 VS Code 啟動，不再阻塞）；(2) `autoMemoryEnabled=false` 現在會完全停用檔案型記憶；(3) `/workflow …` 指令現在可用。
 - E 刻意未做（需你決定）：① `_waLastFinalText` 從未被賦值，所以「WhatsApp 觸發後自動回覆最終結果」整段是死碼——啟用它會改變 WA 行為（可能與模型自己呼叫 `whatsapp_send` 重複），故未動；② `HistoryCompactor` / `MicroCompactor` / `TokenBudgetManager` 死碼模組（R2-E：直接替換前需先修 boundary / system prompt 保留 / toolName 對映等，建議維持現狀或整個移除）；③ knip 需要重新安裝依賴才能跑（`npm install`，我這邊環境沒有 npm）；④ 倉庫內舊 `.bak` / `archive/` 的清理。
 
+**第三輪（2026-12-06 已完成，尚未 commit）— 「剩餘未修項目」一次處理**：`tsc` 零錯誤；測試 47 項通過（新增 `src/Round3.test.js` 7 項，已加進 `npm test`）。
+- [x] **RefusalDetector**：ASCII 單字改為字界比對（`should include` 不再命中 `should i`）；重疊字串只算最長者（「按照以下步驟」不再與「以下步驟」重複計分）；whitelist 不再整段豁免，改為提高判定門檻（出現「已成功」不再放行真正的拒絕語句）
+- [x] **TeamWorkspaceScanner**：總字元預算 400K、單檔 >256KB 先 `stat` 略過、含 NUL 位元組視為二進位、補排除副檔名 / 目錄（`.venv`、`.amiclaw`、`__pycache__`…）、**機密檔案（`.env`、`*.pem`、`id_rsa`…）不再送給模型**、`teamscontext.md` 注入只取尾端 20K、multi-root 以所屬 folder 為基準算相對路徑、findFiles 達上限時明確標示；`appendTeamContext` 一律寫入當下重新讀檔（不再用掃描時的過期快取覆蓋使用者的編輯）並限制檔案 200K
+- [x] **Ask 模式**：`read_workspace` 等唯讀工具加入白名單（contextDepth=full 不再被自己的 digest 要求卡住）；有附圖時不走工具迴圈（圖片不再被丟掉）；sticky prompt cache 改用內容雜湊（含 persona / 分頁）；Ask 的權限說明不再附 yolo 文字；**Stop 現在會中止底層請求**（`_askAbort` 接到 Ollama / OpenAI）
+- [x] **Agent prompt**：`amiAiClaw.systemPrompt`（persona）現在 Agent / Coordinator / Worker 都會套用；權限模式每回合重算並寫入提醒（中途切換 auto-approve / AutoPilot 會生效）；模式提醒改用 user 角色（部分 chat template 不接受非開頭的 system 訊息），並提醒「需要使用者決定時呼叫 `ask_user`」；提醒不進壓縮摘要
+- [x] **session 歸屬**：排隊任務記錄原 session，出隊時先 `activateSession`；`AgentCarryover`、工具呼叫計數、任務描述、最近錯誤、LLM 摘要計數改為**每 session 獨立**（先前是全域單例，A 對話的「最近讀過的檔案」會寫進 B 的筆記）；webview 執行中不允許切換 / 新增對話（串流事件不帶 sessionId，會污染別的畫面）；快照還原後移除已失效的按鈕並重算 `_userMsgCount`；Team 的 session 污染以「執行中禁止切換」緩解
+- [x] **壓縮**：門檻改為考慮固定開銷（system + tools ≈ 7K token）：下限 = system + 3000、上限 = 視窗 85% − tools − 1K，視窗過小時提示調高 `numCtx`；`/compact` 改為真的摘要壓縮（Ask + Agent），不再硬砍到最後 10 則
+- [x] **Team / Workflow**：`[APPROVED]` 判斷排除否定語（`isApproved`）；失敗任務顯示 ❌ 而非 ✅；Copilot 協調路徑中因依賴而從未執行的任務現在會回報並算入結論；多伺服器時 worker 傳完整編碼模型 id（不再全打第一台）；督促輪不再顯示「第 101 輪」；Manager 閱讀階段的提示改為如實說明「只有檔案路徑清單」；`workflow_run` 給 Worker 的指示改用 Worker 版（先前要求呼叫 Worker 沒有的 `spawn_worker`）；`sanitizeName` 保留各語系文字並附雜湊（日文 / 韓文名稱不再互相覆蓋），同時相容舊檔名
+- [x] **安全**：`fetch_url` / `http_request`(GET) 對本機、內網、link-local、metadata 位址需要核准（SSRF，新增 `netGuard.ts`），且 `fetch_url` 移出 AutoPilot 安全白名單；`@path` / `#file:` 提及只允許工作區內且非機密檔案；`ToolAuditLog` 遮罩 token / password / Authorization，工具回傳 `❌` / `錯誤：` 也標為 error；正則搜尋拒絕巢狀量詞（ReDoS）、單行上限、單檔 1MB、20 秒時間預算；`ollama-codex-proxy.js` 只轉發同源路徑（擋 `//host`、absolute-form）並處理上游中斷；`ArtifactRenderer` 連結僅允許 http(s)/mailto；新增 `waAgentAutoApproveShell` 開關（預設維持原行為）
+- [x] **搜尋 / 工具**：`search_workspace` 200→3000、`search_regex` 500→3000、`agentic_file_search` 1000→4000 檔，達上限或逾時會明確標示「結果可能不完整」；`agentic_file_search` 用 CJK 二字組分詞（中文自然語言查詢不再 0 命中）；`BackgroundProvider` kill 不再提早關閉輸出串流、狀態維持 killed；LSP 支援 `LocationLink`；Jenkins `build_number` 驗證 + Jira / Atlassian 回應用 `setEncoding`（不再有中文亂碼）；`whatsapp_disconnect` 不再登出（只關閉連線，下次不必重掃 QR）
+- [x] **webview / 其他**：長輸出用 `appendData`（取代 O(n²) 的 `textContent +=`）；模型清單 fallback 不再覆寫使用者設定；檔案修改清單的勾選在新增項目時同步位移；快照上限 300KB 並在回覆結束後自動儲存；LTM 匯出改由 host 另存新檔；模型管理的伺服器選單重建時保留選擇；`ToDoManager` 載入驗證形狀、進度寫檔改為 1 秒合併；`/doctor` 工具數不再寫死 60；`AgentCarryover` 物件去重
+- **刻意未修 / 屬設計取捨（仍需你決定或實測）**：① WhatsApp 啟動即自動重連——服務綁在側邊欄 webview 面板上，沒有面板就沒有 `WhatsAppManager`，要改需要把 WA 從面板抽成擴充層級單例（較大的重構）；② `HIGH_RISK_CMD` 仍是 regex（可繞過，classifier 是第二層）；③ Team agent 模式仍固定 2 輪、Team 長時間執行的回呼仍於呼叫當下才讀 active session（已由「執行中禁止切換」緩解）；④ `_waLastFinalText` 自動回覆、三個死碼壓縮模組、`archive/` 清理；⑤ `getOllamaUrls` 對重複 URL 視為停用的語意；⑥ `DockerHelpers` timeout 只殺 docker client；⑦ **以上全部都沒有在真實 VS Code / 真實模型上跑過**，只有 `tsc` 與 47 項單元測試。
+
 ---
 
 ## 總覽：為什麼 claw 會失憶（根因摘要）

@@ -11,6 +11,7 @@ import { URL } from 'url';
 import { runDockerPython } from './DockerHelpers';
 import type { IToolProvider, ToolExecutionContext } from './IToolProvider';
 import { isCommandNotFound } from './cmdUtil';
+import { resolvesToPrivateAddress } from './netGuard';
 
 const TOOLS = new Set(['fetch_url','open_browser','http_request','browser_navigate','browser_screenshot','browser_script']);
 
@@ -19,7 +20,7 @@ export class NetworkProvider implements IToolProvider {
 
   execute(name: string, args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<string> {
     switch (name) {
-      case 'fetch_url':         return this._fetchUrl(args);
+      case 'fetch_url':         return this._fetchUrl(args, ctx);
       case 'open_browser':      return this._openBrowser(args);
       case 'http_request':      return this._httpRequest(args, ctx);
       case 'browser_navigate':  return this._browserNavigate(args, ctx);
@@ -29,10 +30,16 @@ export class NetworkProvider implements IToolProvider {
     }
   }
 
-  private _fetchUrl(args: Record<string, unknown>): Promise<string> {
+  private async _fetchUrl(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<string> {
     const rawUrl = (args.url as string || '').trim();
-    if (!rawUrl) return Promise.resolve('請提供 url 參數');
-    try { new URL(rawUrl); } catch { return Promise.resolve(`無效的 URL: ${rawUrl}`); }
+    if (!rawUrl) return '請提供 url 參數';
+    let parsed: URL;
+    try { parsed = new URL(rawUrl); } catch { return `無效的 URL: ${rawUrl}`; }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return `只允許 http / https：${rawUrl}`;
+    // SSRF 防護：本機 / 內網 / metadata 位址需要使用者核准
+    if (await resolvesToPrivateAddress(parsed.hostname)) {
+      if (!await ctx.requestPermission('run', `存取本機 / 內網位址: ${rawUrl}`, 'fetch_url')) return '使用者已拒絕存取本機 / 內網位址';
+    }
     return new Promise<string>(resolve => {
       const protocol = rawUrl.startsWith('https') ? https : http;
       let buf = '';
@@ -60,8 +67,14 @@ export class NetworkProvider implements IToolProvider {
     const reqHeaders = (args.headers as Record<string,string>) || {};
     const reqBody = args.body ? String(args.body) : undefined;
     const reqTimeout = Number(args.timeout || 15000);
+    let _hostForGuard = '';
+    try { _hostForGuard = new URL(reqUrl).hostname; } catch { /* 下方會回報無效 URL */ }
+    const _isPrivate = _hostForGuard ? await resolvesToPrivateAddress(_hostForGuard) : false;
     if (method !== 'GET' && method !== 'HEAD') {
       if (!await ctx.requestPermission('run', `HTTP ${method}: ${reqUrl}`, 'http_request')) return '使用者已拒絕 HTTP 請求';
+    } else if (_isPrivate) {
+      // GET / HEAD 本來免核准；但目標是本機 / 內網 / metadata 時需要核准（SSRF）
+      if (!await ctx.requestPermission('run', `HTTP ${method} 存取本機 / 內網位址: ${reqUrl}`, 'http_request')) return '使用者已拒絕存取本機 / 內網位址';
     }
     return new Promise<string>(resolve => {
       let parsedUrl: URL; try { parsedUrl = new URL(reqUrl); } catch { resolve('無效的 URL'); return; }

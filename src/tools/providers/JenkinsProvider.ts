@@ -168,7 +168,9 @@ export class JenkinsProvider implements IToolProvider {
     const user    = cfg.get<string>('jenkinsUser', '').trim();
     const tok     = cfg.get<string>('jenkinsToken', '').trim();
     const job     = ((args.job as string) || cfg.get<string>('jenkinsDefaultJob', 'SeamlessBuild')).trim();
-    const bNum    = args.build_number ? String(args.build_number) : 'lastBuild';
+    const bNum    = args.build_number ? String(args.build_number).trim() : 'lastBuild';
+    // build_number 會拼進 URL 路徑：只接受數字或 Jenkins 的 lastXxxBuild 別名（避免 `../` 等路徑注入）
+    if (!/^(\d+|last(Successful|Failed|Completed|Stable|Unsuccessful)?Build)$/.test(bNum)) return `無效的 build_number: ${bNum}`;
     const inclLog = args.include_log !== false;
     const logLines = Math.min(Number(args.log_lines || 100), 500);
     const auth    = (user && tok) ? 'Basic ' + Buffer.from(`${user}:${tok}`).toString('base64') : '';

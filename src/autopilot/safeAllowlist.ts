@@ -34,8 +34,7 @@ export const AUTOPILOT_SAFE_TOOLS: ReadonlySet<string> = new Set([
   'diff_files',
   // 使用量統計唯讀查詢
   'usage_analysis',
-  // 抓 URL 文字（不執行）
-  'fetch_url',
+  // 注意：fetch_url 不列入——抓到本機 / 內網位址時需要核准（SSRF），不能被 AutoPilot 安全白名單直接放行
 ]);
 
 export function isSafeAutoPilotTool(name: string): boolean {

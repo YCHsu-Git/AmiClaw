@@ -1157,7 +1157,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           else if (msg.type === 'teamRolesConfig') { if (msg.roles && msg.roles.length) _teamRolesConfig = msg.roles; }
           else if (msg.type === 'teamTodoList')  { createTodoPanel(msg.tasks); }
           else if (msg.type === 'teamTodoStart') { updateTodo(msg.idx, 'running', msg.worker); }
-          else if (msg.type === 'teamTodoDone')  { updateTodo(msg.idx, 'done'); }
+          else if (msg.type === 'teamTodoDone')  { updateTodo(msg.idx, msg.failed ? 'failed' : 'done'); }
           else if (msg.type === 'debateStart')   { _debateRunning = true; var _dsBar = document.getElementById('debateSwapBar'); if (_dsBar) _dsBar.style.display = 'flex'; createDebateHeader(msg.labelA, msg.labelB, msg.labelJ, msg.colorA, msg.colorB, msg.colorJ, msg.gameType, msg.speakerLabels, msg.speakerColors); }
           else if (msg.type === 'debateTurnStart') { startDebateTurn(msg.speaker, msg.round, msg.label, msg.color); }
           else if (msg.type === 'debateChunk')   { appendDebateChunk(msg.speaker, msg.chunk); }
@@ -1208,7 +1208,11 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           else if (msg.type === 'askUserCancel') { hideAskUserBar(); }
           else if (msg.type === 'fileModified') {
             _fileMods.unshift({ filePath: msg.filePath, op: msg.op, ts: msg.ts || Date.now(), linesAdded: msg.linesAdded, linesRemoved: msg.linesRemoved, patch: msg.patch || '' });
-            if (_fileMods.length > 100) { _fileMods.pop(); }
+            // 新項目插在最前面：已勾選的 index 必須同步 +1，否則勾選會悄悄位移到別的檔案（批次開啟 / 移除就會作用在錯的檔案上）
+            if (_fileModSelected && _fileModSelected.size) {
+              var _shifted = new Set(); _fileModSelected.forEach(function(i) { _shifted.add(i + 1); }); _fileModSelected = _shifted;
+            }
+            if (_fileMods.length > 100) { _fileMods.pop(); if (_fileModSelected) { _fileModSelected.delete(100); } }
             renderFileMods();
             if (fileModBtn && !fileModPanel.classList.contains('visible')) {
               fileModBtn.classList.add('active');
@@ -1359,6 +1363,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
                 var delNext = getActiveSession();
                 resetTransientNodes();
                 chat.innerHTML = (delNext && delNext.html) || '';
+                afterRestoreDom();
                 clearFiles();
                 vscode.postMessage({ type: 'switchChatSession', sessionId: _activeChatSessionId });
               }
@@ -1408,6 +1413,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
             _activeChatSessionId = forkId;
             resetTransientNodes();
             chat.innerHTML = forkSess.html || '';
+            afterRestoreDom();
             _userMsgCount = chat.querySelectorAll('.msg.user').length;
             clearFiles();
             renderChatSessionSelect();
@@ -1506,10 +1512,30 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       function saveActiveSessionSnapshot() {
         var s = getActiveSession();
         if (!s) return;
-        s.html = chat.innerHTML;
+        var html = chat.innerHTML;
+        // 每個 session 的 HTML 快照上限 300KB：先前無上限，workspaceState 與每次 saveWebviewState 的訊息會無限成長。
+        // 超過時從最舊的訊息節點開始丟（不能直接截字串，會切斷標籤）
+        if (html.length > 300000) {
+          var tmp = chat.cloneNode(true);
+          while (tmp.children.length > 1 && tmp.innerHTML.length > 300000) { tmp.removeChild(tmp.firstElementChild); }
+          html = tmp.innerHTML;
+        }
+        s.html = html;
         s.scrollTop = chat.scrollTop;
         persistSessionState();
       }
+
+      // 回覆結束後也要存快照：先前只有切換 / 新增 / 清除 / fork / beforeunload 才存，
+      // 而 webview 被隱藏或重載時 beforeunload 不一定會觸發 → 最近的對話畫面會遺失
+      var _snapshotTimer = null;
+      function scheduleSnapshotSave() {
+        if (_snapshotTimer) clearTimeout(_snapshotTimer);
+        _snapshotTimer = setTimeout(function() { _snapshotTimer = null; try { saveActiveSessionSnapshot(); } catch (e) {} }, 1500);
+      }
+      window.addEventListener('message', function(ev) {
+        var d = ev.data; if (!d) return;
+        if (d.type === 'streamEnd' || d.type === 'assistant' || d.type === 'error' || (d.type === 'agentStatus' && d.running === false) || d.type === 'teamEnd' || d.type === 'debateEnd') { scheduleSnapshotSave(); }
+      });
 
       function resetTransientNodes() {
         _streamNode = null; _agentStepNode = null; _pendingBubble = null; _agentTodosPanel = null;
@@ -1533,8 +1559,25 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         });
       }
 
+      /**
+       * 還原 HTML 快照（chat.innerHTML = snapshot）之後必須做的善後：
+       * 1) 快照只有 HTML，原本綁在按鈕上的 addEventListener（套用 / 插入 / 複製 / 摘要 / 分支 / 編輯）全部遺失，
+       *    留著只會是點了沒反應的死按鈕 → 移除；
+       * 2) _userMsgCount 必須依還原後的 DOM 重算，否則之後的 userIdx 全錯，host 的 editMessage / forkSession 會截錯位置。
+       */
+      function afterRestoreDom() {
+        try { chat.querySelectorAll('.bubble button, .msg-action-btn').forEach(function(b) { b.remove(); }); } catch (e) {}
+        _userMsgCount = chat.querySelectorAll('.msg.user').length;
+      }
+
       function switchChatSession(sessionId) {
         if (!sessionId) return;
+        // 執行中切換對話：串流事件不帶 sessionId，chunk 會長進別的對話的畫面 → 執行中不允許切換（host 端也已鎖定 session）
+        if (_agentRunning && sessionId !== _activeChatSessionId) {
+          appendMessage('assistant', '⏳ Agent 正在執行中，請先按停止或等待完成後再切換對話。');
+          renderChatSessionSelect();
+          return;
+        }
         saveActiveSessionSnapshot();
         _activeChatSessionId = sessionId;
         var s = getActiveSession();
@@ -1545,6 +1588,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         }
         resetTransientNodes();
         chat.innerHTML = s.html || '';
+        afterRestoreDom();
         clearFiles();
         // 用 rAF 等 DOM paint 後再還原捲軸位置
         if (s.scrollTop) { requestAnimationFrame(function() { chat.scrollTop = s.scrollTop; }); }
@@ -1575,6 +1619,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       }
 
       function createNewSession() {
+        if (_agentRunning) { appendMessage('assistant', '⏳ Agent 正在執行中，請先按停止或等待完成後再建立新對話。'); return; }
         saveActiveSessionSnapshot();
         _chatSeq += 1;
         var id = 'chat-' + Date.now() + '-' + _chatSeq;
@@ -1583,6 +1628,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         _activeChatSessionId = id;
         resetTransientNodes();
         chat.innerHTML = '';
+        _userMsgCount = 0;
         clearFiles();
         renderChatSessionSelect();
         vscode.postMessage({ type: 'switchChatSession', sessionId: _activeChatSessionId });
@@ -1617,6 +1663,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         var next = getActiveSession();
         resetTransientNodes();
         chat.innerHTML = (next && next.html) || '';
+        afterRestoreDom();
         clearFiles();
         renderChatSessionSelect();
         vscode.postMessage({ type: 'switchChatSession', sessionId: _activeChatSessionId });
@@ -2241,6 +2288,12 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       // -- Markdown 渲染工具函式 -------------------------------------------
       function escHtml(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
       // 放進 HTML 屬性（title="..." / data-x="..."）用：另外跳脫雙引號與單引號
+      // 串流輸出用：對最後一個文字節點 appendData。先前用 el.textContent += chunk，每個 chunk 都會把整段文字重設一次（O(n)），
+      // 長輸出（數萬字）時總成本是 O(n²)，畫面會越來越卡
+      function appendText(el, s) {
+        var last = el.lastChild;
+        if (last && last.nodeType === 3) { last.appendData(s); } else { el.appendChild(document.createTextNode(s)); }
+      }
       function escAttr(s) { return escHtml(s).replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
       function renderInline(txt) {
         // 先跳脫 HTML，再套用 inline 語法
@@ -2787,7 +2840,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         var tok = Math.round(m.charCount / 4);
         var secs = Math.round((Date.now() - (m.thinkStart || Date.now())) / 1000);
         var ll = m.thinkNode.querySelector('.think-label'); if (ll) ll.textContent = _tmLabel + ' (~' + tok + ' tokens, ' + secs + 's)';  
-        var pre = m.thinkNode.querySelector('pre.think-stream'); if (pre) { pre.textContent += chunk; pre.scrollTop = pre.scrollHeight; }
+        var pre = m.thinkNode.querySelector('pre.think-stream'); if (pre) { appendText(pre, chunk); pre.scrollTop = pre.scrollHeight; }
         chat.scrollTop = chat.scrollHeight;
       }
 
@@ -2808,7 +2861,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           var rb = document.createElement('div'); rb.className = 'response-body'; rb.style.whiteSpace = 'pre-wrap';
           m.bubble.appendChild(rb); m.responseNode = rb;
         }
-        m.responseNode.textContent += chunk;
+        appendText(m.responseNode, chunk);
         chat.scrollTop = chat.scrollHeight;
       }
 
@@ -2851,7 +2904,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       }
       function appendTeamTodoListChunk(chunk) {
         if (!_todoListNode) return;
-        _todoListNode.body.textContent += chunk;
+        appendText(_todoListNode.body, chunk);
         chat.scrollTop = chat.scrollHeight;
       }
 
@@ -2867,7 +2920,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
 
       function appendTeamSynthChunk(chunk) {
         if (!_synthNode) return;
-        _synthNode.body.textContent += chunk;
+        appendText(_synthNode.body, chunk);
         chat.scrollTop = chat.scrollHeight;
       }
 
@@ -2906,7 +2959,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           }, 1000);
         }
         _orchestratorNode.thinkChars = (_orchestratorNode.thinkChars || 0) + chunk.length;
-        var orcPre = _orchestratorNode.thinkNode.querySelector('pre.think-stream'); if (orcPre) { orcPre.textContent += chunk; orcPre.scrollTop = orcPre.scrollHeight; }
+        var orcPre = _orchestratorNode.thinkNode.querySelector('pre.think-stream'); if (orcPre) { appendText(orcPre, chunk); orcPre.scrollTop = orcPre.scrollHeight; }
         chat.scrollTop = chat.scrollHeight;
       }
 
@@ -2923,7 +2976,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           var _orcDone = _orcName2 ? '\\uD83E\\uDDE0 ' + _orcName2 + ' \u601d\u8003\u904e\u7a0b' : '\\uD83E\\uDDE0 \u601d\u8003\u904e\u7a0b';
           if (orcLbl) orcLbl.textContent = _orcDone + ' (~' + orcTok + ' tokens, \u8017\u6642 ' + orcSecs + 's)';
         }
-        _orchestratorNode.body.textContent += chunk;
+        appendText(_orchestratorNode.body, chunk);
         chat.scrollTop = chat.scrollHeight;
       }
 
@@ -2962,10 +3015,12 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       }
       function updateTodo(idx, status, worker) {
         var row = document.getElementById('todo_item_' + idx); if (!row) return;
-        row.className = 'team-todo-item' + (status === 'done' ? ' t-done' : status === 'running' ? ' t-running' : '');
-        var st = row.querySelector('.team-todo-status'); if (st) st.textContent = status === 'done' ? '\u2705' : status === 'running' ? '\uD83D\uDD04' : '\u23f3';
+        var _finished = (status === 'done' || status === 'failed');
+        row.className = 'team-todo-item' + (_finished ? ' t-done' : status === 'running' ? ' t-running' : '');
+        // 失敗的任務顯示 ❌（先前一律顯示 ✅，使用者以為全部成功）
+        var st = row.querySelector('.team-todo-status'); if (st) st.textContent = status === 'done' ? '\u2705' : status === 'failed' ? '\u274C' : status === 'running' ? '\uD83D\uDD04' : '\u23f3';
         var wk = document.getElementById('todo_worker_' + idx); if (wk && worker) wk.textContent = '\u2190 ' + worker;
-        if (status === 'done') {
+        if (_finished) {
           _todoChecked++;
           var total = _todosPanel ? _todosPanel.querySelectorAll('.team-todo-item').length : 0;
           var count2 = document.getElementById('agTodosCount'); if (count2) count2.textContent = _todoChecked + '/' + total + ' \u5df2\u5b8c\u6210';
@@ -3168,7 +3223,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
 
       function appendTeamReviewChunk(id, chunk) {
         var m = _teamNodes[id]; if (!m || !m.reviewNode) return;
-        m.reviewNode.textContent += chunk; chat.scrollTop = chat.scrollHeight;
+        appendText(m.reviewNode, chunk); chat.scrollTop = chat.scrollHeight;
       }
 
       function finalizeTeamRound(id, approved) {
@@ -3433,7 +3488,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         bub.style.borderLeft = '3px solid ' + color;
         var h = document.createElement('div'); h.className = 'debate-turn-header';
         h.style.color = color;
-        h.innerHTML = roleIcon + ' <strong>' + escHtml(label) + '</strong>' + (round >= 0 ? ' <span style="opacity:0.5;font-weight:normal">\u7b2c ' + (round + 1) + ' \u8f2a</span>' : '');
+        h.innerHTML = roleIcon + ' <strong>' + escHtml(label) + '</strong>' + (round >= 0 && round < 100 ? ' <span style="opacity:0.5;font-weight:normal">\u7b2c ' + (round + 1) + ' \u8f2a</span>' : '');
         var boardNode = document.createElement('pre'); boardNode.className = 'debate-board'; boardNode.style.display = 'none';
         var body = document.createElement('div'); body.className = 'debate-turn-body';
         bub.appendChild(h); bub.appendChild(boardNode); bub.appendChild(body); node.appendChild(bub);
@@ -3461,7 +3516,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           }, 1000);
         }
         d.thinkChars = (d.thinkChars || 0) + chunk.length;
-        var pre = d.thinkNode.querySelector('pre.think-stream'); if (pre) { pre.textContent += chunk; pre.scrollTop = pre.scrollHeight; }
+        var pre = d.thinkNode.querySelector('pre.think-stream'); if (pre) { appendText(pre, chunk); pre.scrollTop = pre.scrollHeight; }
         chat.scrollTop = chat.scrollHeight;
       }
       function appendDebateChunk(speaker, chunk) {
@@ -3572,7 +3627,8 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           });
         })();
         // 只有當選擇被迫 fallback（原 UI 選擇不在新清單中）才寫回設定，避免 race condition 覆蓋使用者選擇
-        if (modelSelect.value && modelSelect.value !== prevUiValue) { vscode.postMessage({ type: 'saveModel', model: modelSelect.value }); }
+        // 不再把「被迫 fallback 的選項」寫回使用者設定：Ollama 暫時斷線、清單只剩 Copilot 模型時，先前會把使用者原本設定的模型靜默改掉。
+        // 送出訊息時一律帶 UI 目前的模型，不需要持久化；使用者主動切換才會走上方 change handler 的 saveModel。
       }
 
       function updateConnStatus(ok, url, message) {
@@ -3771,6 +3827,8 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
 
       function populateMgmtServerSelect() {
         if (!mgmtServerSelect) return;
+        // 保留目前選擇的伺服器：先前每次重建（例如 pull 完成後）都會跳回第一台，多伺服器時使用者要重選
+        var _prevMgmt = mgmtServerSelect.value;
         mgmtServerSelect.innerHTML = '';
         _mgmtServers.forEach(function(srv) {
           var opt = document.createElement('option');
@@ -3778,6 +3836,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           opt.textContent = srv.url;
           mgmtServerSelect.appendChild(opt);
         });
+        if (_prevMgmt) { for (var _mi = 0; _mi < mgmtServerSelect.options.length; _mi++) { if (mgmtServerSelect.options[_mi].value === _prevMgmt) { mgmtServerSelect.value = _prevMgmt; break; } } }
       }
 
       if (manageModelsBtn) {
@@ -3890,9 +3949,8 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         var d = new Date();
         var ds = d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
         var data = JSON.stringify({ version: 1, exportedAt: d.toISOString(), ltm: content }, null, 2);
-        var blob = new Blob([data], { type: 'application/json' });
-        var url = URL.createObjectURL(blob);
-        var a = document.createElement('a'); a.href = url; a.download = 'ltm-backup-' + ds + '.json'; a.click(); URL.revokeObjectURL(url);
+        // webview 沙箱下 blob + <a download> 不一定能觸發下載：改由 host 彈出儲存對話框並寫檔
+        vscode.postMessage({ type: 'saveTextFile', filename: 'ltm-backup-' + ds + '.json', content: data });
       });
       var importLtmBtn = document.getElementById('importLtmBtn');
       var importLtmInput = document.getElementById('importLtmInput');

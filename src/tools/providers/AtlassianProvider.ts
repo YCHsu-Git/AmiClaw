@@ -133,7 +133,9 @@ export class AtlassianProvider implements IToolProvider {
           headers: { 'Authorization': header, 'Accept': 'application/json', 'Content-Type': 'application/json', ...(buf?{'Content-Length':buf.length}:{}) },
         }, res => {
           let data = '';
-          res.on('data', (c: Buffer) => { data += c; });
+          // setEncoding：以 Buffer 逐塊 `data += c` 會在多位元組字元（中文）剛好被切在兩塊之間時產生亂碼
+          res.setEncoding('utf8');
+          res.on('data', (c: string) => { data += c; });
           res.on('end', () => resolve({ status: res.statusCode ?? 0, data }));
         });
         req.on('error', (e: Error) => resolve({ status: 0, data: e.message }));

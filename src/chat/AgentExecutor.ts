@@ -3,7 +3,7 @@ import { DEFAULT_COMPACTABLE_TOOLS } from '../context/MicroCompactor';
 import { estimateTokensRough, messageTokenText } from '../context/TokenBudgetManager';
 import { formatCompactSummary } from '../context/HistoryCompactor';
 import { buildWorkspaceDigest, getCurrentContextDepth, fmtSize } from '../context/WorkspaceDigest';
-import { buildAgentSystemPrompt, buildShadowSupervisorPrompt, PermissionMode } from '../context/SystemPromptBuilder';
+import { buildAgentSystemPrompt, buildShadowSupervisorPrompt, buildPermissionModeNote, PermissionMode } from '../context/SystemPromptBuilder';
 import { isAutoPilotActive } from '../autopilot';
 import { AgentCarryover } from './AgentCarryover';
 import { isRefusalResponse, isChoiceConfirmation } from './RefusalDetector';
@@ -38,6 +38,8 @@ export interface AgentExecutorCallbacks {
   setChatHistory?: (history: AgentExecutorChatMessage[]) => void;
   getChatHistories?: () => Record<string, AgentExecutorChatMessage[]>;
   getActiveSessionId: () => string;
+  /** 把 host 的目前 session 切到指定 id（佇列任務出隊時使用） */
+  activateSession?: (sessionId: string) => void;
   getLongTermMemory: () => string;
   trackUsage: (model: string, tokens: number, multiplier?: string, toolCall?: boolean, inputTokens?: number, outputTokens?: number) => void;
   trackLatency: (model: string, ms: number) => void;
@@ -148,14 +150,30 @@ export class AgentExecutor {
   private _autoRunning = false;
   private _autoCancel = false;
   private _autoMaxIterations = 50;
-  private _carryover = new AgentCarryover();
   // Session Notes 追蹤
-  private _sessionToolCallCount = 0;
-  private _sessionTaskDescription = '';
-  private _sessionRecentErrors: string[] = [];
+  /**
+   * 每個 session 各自的執行期狀態（carry-over、工具呼叫計數、任務描述、最近錯誤）。
+   * 先前這些都是 AgentExecutor 的全域單例：在 A 對話累積的「最近讀過的檔案 / 工作紀錄」會被寫進 B 對話的筆記與壓縮摘要。
+   * 以下 getter / setter 維持原本的屬性名稱，依 _sessionKey()（執行中 = 鎖定的 session）取得對應狀態。
+   */
+  private _runtimes = new Map<string, { carryover: AgentCarryover; toolCalls: number; taskDesc: string; errors: string[]; lastLlm: number }>();
+  private _rtFor(key: string) {
+    let rt = this._runtimes.get(key);
+    if (!rt) { rt = { carryover: new AgentCarryover(), toolCalls: 0, taskDesc: '', errors: [], lastLlm: 0 }; this._runtimes.set(key, rt); }
+    return rt;
+  }
+  private get _rt() { return this._rtFor(this._sessionKey()); }
+  private get _carryover(): AgentCarryover { return this._rt.carryover; }
+  private get _sessionToolCallCount(): number { return this._rt.toolCalls; }
+  private set _sessionToolCallCount(v: number) { this._rt.toolCalls = v; }
+  private get _sessionTaskDescription(): string { return this._rt.taskDesc; }
+  private set _sessionTaskDescription(v: string) { this._rt.taskDesc = v; }
+  private get _sessionRecentErrors(): string[] { return this._rt.errors; }
+  private set _sessionRecentErrors(v: string[]) { this._rt.errors = v; }
   /** 最後一次儲存的筆記（避免重複 I/O），依 session 分開保存；存取一律走 _sessionNotesCache（使用目前執行 / 顯示中的 session） */
   private _notesCacheBySession: Record<string, string> = {};
-  private _lastLlmMemoryCallCount = 0;  // 上次 LLM 背景摘要時的累計工具呼叫數
+  private get _lastLlmMemoryCallCount(): number { return this._rt.lastLlm; }  // 上次 LLM 背景摘要時的累計工具呼叫數
+  private set _lastLlmMemoryCallCount(v: number) { this._rt.lastLlm = v; }
   private get _sessionNotesCache(): string { return this._notesCacheBySession[this._sessionKey()] ?? ''; }
   private set _sessionNotesCache(value: string) { this._notesCacheBySession[this._sessionKey()] = value; }
   // 影子督促人格（Monitor）：本次執行已介入的次數（斷路器上限見 SHADOW_MAX）
@@ -214,6 +232,7 @@ export class AgentExecutor {
       recordToShortTerm: task.recordToShortTerm,
       waTriggered: task.waTriggered,
       shadowModelOverride: task.shadowModelOverride,
+      sessionId: this._callbacks.getActiveSessionId(),
     });
 
     const queueDepth = this._agentQueue.length;
@@ -241,6 +260,11 @@ export class AgentExecutor {
           shadowModelOverride?: string;
         };
 
+        // 回到排隊當時的 session（先前出隊時用「現在顯示中」的 session，使用者切換分頁後任務會跑進別人的對話）
+        if (task.sessionId && task.sessionId !== this._callbacks.getActiveSessionId()) {
+          this._callbacks.activateSession?.(task.sessionId);
+        }
+
         if (task.kind === 'coordinator') {
           await this.handleCoordinator(task.prompt, task.modelOverride, task.waTriggered);
         } else {
@@ -258,6 +282,19 @@ export class AgentExecutor {
     } finally {
       this._agentQueueProcessing = false;
     }
+  }
+
+  /** `/compact` 指令：立即摘要壓縮目前 session 的 Agent 訊息（Agent 執行中不處理，避免與執行迴圈互相覆寫）。 */
+  public async compactNow(): Promise<boolean> {
+    if (this._agentRunning) { return false; }
+    const cfg = vscode.workspace.getConfiguration('amiAiClaw');
+    const urls = this._services.getOllamaUrls(cfg);
+    const raw = cfg.get<string>('model') ?? '';
+    const normalized = raw.startsWith('copilot/') ? `copilot::${raw.slice('copilot/'.length)}` : raw;
+    const { url, model } = normalized.startsWith('copilot::') ? { url: urls[0], model: normalized } : this._services.decodeOllamaModel(normalized, urls);
+    const before = this._agentMessages.length;
+    await this.autoSummarizeHistory(model, url, true);
+    return this._agentMessages.length !== before;
   }
 
   public cancelAuto(): void {
@@ -357,6 +394,7 @@ export class AgentExecutor {
     const coordChatHistory = this._callbacks.getChatHistory();
     const coordLtm = this._callbacks.getLongTermMemory();
     const coordRules = this._callbacks.getProjectRules?.() ?? '';
+    const coordPersona = (vscode.workspace.getConfiguration('amiAiClaw').get<string>('systemPrompt') ?? '').trim();
 
     await this._callbacks.ensureModelReady(baseUrl, model);
 
@@ -432,6 +470,7 @@ export class AgentExecutor {
       '- 複雜任務可以拆成多個連續的 spawn_worker 呼叫',
       '- Worker 看不到本對話：與任務相關的先前結論、使用者偏好、長期記憶，請在 spawn_worker 的 context 欄位明確帶入',
       `- 工作區路徑：${vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd()}`,
+      ...(coordPersona ? ['', '## 使用者自訂指示', coordPersona] : []),
       ...(coordLtm ? ['', '## 長期記憶', coordLtm.slice(0, 4000)] : []),
       ...(coordRules ? ['', '## Project Rules', coordRules.trim()] : []),
     ].join('\n');
@@ -598,6 +637,7 @@ export class AgentExecutor {
 
     const projectRules = this._callbacks.getProjectRules?.() ?? '';
     const workerLtm = this._callbacks.getLongTermMemory();
+    const workerPersona = (vscode.workspace.getConfiguration('amiAiClaw').get<string>('systemPrompt') ?? '').trim();
     const roleLabel = role === 'explorer' ? 'Explorer（唯讀）' : 'Implementer（可寫入執行）';
     const workerSystemPrompt = [
       `你是 Worker Agent #${workerIdx}（角色：${roleLabel}）。`,
@@ -610,6 +650,7 @@ export class AgentExecutor {
       '2. 完成後呼叫 report_result(status, summary, files_changed?)，summary 限 500 字',
       '3. 協調員只看 report_result 的摘要，不看工具輸出詳情',
       `工作區路徑：${vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd()}`,
+      ...(workerPersona ? [`## 使用者自訂指示\n${workerPersona}`] : []),
       ...(workerLtm ? [`## 長期記憶\n${workerLtm.slice(0, 3000)}`] : []),
       ...(projectRules ? [`## Project Rules\n${projectRules.trim()}`] : []),
     ].join('\n');
@@ -755,7 +796,8 @@ export class AgentExecutor {
               continue;
             }
             if (!run) { run = await createRun(wf); }
-            const prompt = buildWorkflowCoordinatorPrompt(wf, run);
+            // Worker 沒有 spawn_worker / coordinator_done：用 worker 版本的指示（先前回傳協調員版，Worker 照做會呼叫不存在的工具）
+            const prompt = buildWorkflowCoordinatorPrompt(wf, run, true);
             workerMessages.push({ role: 'tool', content: `工作流程已載入（${wf.steps.length} 步，RunID: ${run.runId}）：\n${prompt}`, tool_call_id: toolCall.id ?? fn.name });
           }
           continue;
@@ -866,14 +908,10 @@ export class AgentExecutor {
       this._activeMessages = cleared;
     }
     // 清除會話時重置 Session Notes 狀態
-    this._sessionToolCallCount = 0;
-    this._sessionTaskDescription = '';
-    this._sessionRecentErrors = [];
-    this._lastLlmMemoryCallCount = 0;
+    this._runtimes.delete(sessionId);
     delete this._notesCacheBySession[sessionId];
     void saveSessionNotes('', sessionId); // 該 session 的筆記一併清掉，避免之後被當成「上次進度」注入
     this._notesQueue = []; // 清除未執行的筆記更新，避免寫入已清除 session 的舊資料
-    this._carryover.reset();
     if (this._callbacks.getActiveSessionId() === sessionId) {
       this._postContextPercent();
     }
@@ -1084,6 +1122,7 @@ export class AgentExecutor {
           workspaceDigestBlock,
           longTermMemory: ltm,
           projectRules: projectRules || undefined,
+          persona: (cfg.get<string>('systemPrompt') ?? '').trim() || undefined,
           sessionNotes: sessionNotes || undefined,
           recentTasks: recentTasks || undefined,
           permissionMode,
@@ -1097,11 +1136,14 @@ export class AgentExecutor {
       // 誤以為自己切回 Ask / 唯讀模式。每個新回合補一句簡短提醒（recency bias），並先移除舊提醒避免逐回合累積。
       for (let i = this._agentMessages.length - 1; i >= 0; i--) {
         const m = this._agentMessages[i];
-        if (m.role === 'system' && typeof m.content === 'string' && m.content.startsWith(MODE_REMINDER_PREFIX)) { this._agentMessages.splice(i, 1); }
+        if (typeof m.content === 'string' && m.content.startsWith(MODE_REMINDER_PREFIX)) { this._agentMessages.splice(i, 1); }
       }
+      // 每回合重新計算權限模式（使用者可能中途切換 auto-approve / AutoPilot；原本的 system prompt 只在第一回合建立，之後就過期了）。
+      // 提醒改用 user 角色：部分 chat template（vLLM + Mistral / Gemma）不接受「非開頭的 system 訊息」。
+      const reminderPermission: PermissionMode = cfg.get<boolean>('agentAutoApproveWrite', false) ? 'yolo' : isAutoPilotActive() ? 'autopilot' : 'manual';
       this._agentMessages.push({
-        role: 'system',
-        content: MODE_REMINDER_PREFIX + '你目前仍處於 AGENT 執行模式，不是 Ask / 唯讀模式，也沒有人要求你切換模式。請直接呼叫工具完成任務，不得以「模式限制」為由拒絕、詢問是否可以執行、或把步驟教給使用者自己做。',
+        role: 'user',
+        content: MODE_REMINDER_PREFIX + '你目前仍處於 AGENT 執行模式，不是 Ask / 唯讀模式，也沒有人要求你切換模式。請直接呼叫工具完成任務，不得以「模式限制」為由拒絕、詢問是否可以執行、或把步驟教給使用者自己做。若確實需要使用者決定，請呼叫 ask_user 工具，不要用純文字詢問。\n' + buildPermissionModeNote(reminderPermission),
       });
     }
 
@@ -1630,8 +1672,9 @@ export class AgentExecutor {
   private async _updateSessionMemoryWithLLM(model: string, baseUrl: string, sessionKey: string): Promise<void> {
     // 距離上次 LLM 摘要至少又累積 N 次工具呼叫才更新（先前用「累計值 >= N」，導致之後每一輪——連純聊天都會——
     // 各排一次背景 LLM 呼叫，與使用者下一個請求搶資源，Copilot / OpenAI 還會白耗額度）
-    if (this._sessionToolCallCount - this._lastLlmMemoryCallCount < AgentExecutor.LLM_MEMORY_MIN_CALLS) { return; }
-    this._lastLlmMemoryCallCount = this._sessionToolCallCount;
+    const rt = this._rtFor(sessionKey);   // 背景執行時使用者可能已切到別的對話：不能讀「現在顯示中」那個的計數
+    if (rt.toolCalls - rt.lastLlm < AgentExecutor.LLM_MEMORY_MIN_CALLS) { return; }
+    rt.lastLlm = rt.toolCalls;
 
     // 集近期訊息，跳過 system，截斷大型 tool 結果（用排程時鎖定的 session，而不是此刻顯示中的那個）
     const recentMsgs = (this._agentMessagesBySession[sessionKey] ?? [])
@@ -1688,7 +1731,7 @@ export class AgentExecutor {
 
     const ts = new Date().toISOString().replace('T', ' ').slice(0, 16);
     // 寫成結構化筆記中的獨立區段（withLlmSection），不再整份覆寫：先前這裡會把 buildSessionNotes 的 Task / Errors 等區段全部洗掉
-    const llmText = `_🤖 ${ts} · ${this._sessionToolCallCount} 次工具呼叫_\n\n${raw.trim()}`;
+    const llmText = `_🤖 ${ts} · ${rt.toolCalls} 次工具呼叫_\n\n${raw.trim()}`;
     const merged = withLlmSection(this._notesCacheBySession[sessionKey] ?? '', llmText);
     this._notesCacheBySession[sessionKey] = merged;
     await this._callbacks.onSessionNotesUpdate(merged, sessionKey);
@@ -1926,12 +1969,38 @@ export class AgentExecutor {
   // ─────────────────────────────────────────────────────────────────────────
   // Context 百分比（通知 webview 更新進度條）
   // ─────────────────────────────────────────────────────────────────────────
+  private _toolTokensCache?: { n: number; tokens: number };
+  private _warnedSmallCtx = false;
+
+  /**
+   * 壓縮門檻（token）：基準為視窗的 45%，但要同時考慮「固定開銷」：
+   * - 下限：system prompt + 3000（先前小視窗下對話空間只剩 2～3K，幾乎每一步都壓縮）
+   * - 上限：視窗 85% 扣掉 tool 定義與輸出預留（tool 定義約 7K token，不在訊息估算內，卻確實佔用視窗）
+   * 視窗太小而下限超過上限時，以上限為準並提醒使用者調高 numCtx。
+   */
+  private _computeCompactThreshold(messages: AgentExecutorChatMessage[]): number {
+    const cfgThreshold = vscode.workspace.getConfiguration('amiAiClaw').get<number>('autoSummarizeThreshold', 8000);
+    const ctx = this._modelContextLength;
+    if (ctx <= 0) { return cfgThreshold > 0 ? cfgThreshold : 8000; }
+    const tools = this._services.agentTools ?? [];
+    if (!this._toolTokensCache || this._toolTokensCache.n !== tools.length) {
+      this._toolTokensCache = { n: tools.length, tokens: Math.ceil(this._services.estimateTokens(JSON.stringify(tools))) };
+    }
+    const sysTokens = messages[0]?.role === 'system' ? Math.ceil(this._services.estimateTokens(messageTokenText(messages[0]))) : 0;
+    const base = Math.floor(ctx * 0.45);
+    const floor = sysTokens + 3000;
+    const ceiling = Math.max(2000, Math.floor(ctx * 0.85) - this._toolTokensCache.tokens - 1024);
+    if (floor > ceiling && !this._warnedSmallCtx) {
+      this._warnedSmallCtx = true;
+      this._callbacks.log(`[Context] 視窗 ${ctx} token 太小：system≈${sysTokens} + tools≈${this._toolTokensCache.tokens} 幾乎佔滿，對話空間不足`);
+      this._callbacks.postToWebview({ type: 'agentStepProgress', text: `⚠️ context 視窗僅 ${ctx} token，system prompt 與工具定義已佔用大半，會頻繁壓縮對話。建議把 amiAiClaw.numCtx 調到 32768 以上。` });
+    }
+    return Math.max(2000, Math.min(Math.max(base, floor), ceiling));
+  }
+
   private _postContextPercent(messages: AgentExecutorChatMessage[] = this._agentMessages): void {
-    const cfg = vscode.workspace.getConfiguration('amiAiClaw');
-    const cfgThreshold = cfg.get<number>('autoSummarizeThreshold', 8000);
-    // 門檻需與 autoSummarizeHistory 一致（45% of window），否則進度條分母是整個 context window，
-    // 一般對話量相對之下永遠顯示 0%，看起來像是壞掉。
-    const threshold = this._modelContextLength > 0 ? Math.floor(this._modelContextLength * 0.45) : cfgThreshold;
+    // 門檻需與 autoSummarizeHistory 一致，否則進度條分母不同，會顯示錯誤的百分比
+    const threshold = this._computeCompactThreshold(this._agentMessages);
     const tokens = Math.ceil(this._services.estimateTokens(messages.map(m => messageTokenText(m)).join('')));
     const pct = Math.round(tokens / threshold * 100);
     this._callbacks.postToWebview({ type: 'contextPercent', tokens, pct, threshold });
@@ -1978,7 +2047,7 @@ export class AgentExecutor {
   // ─────────────────────────────────────────────────────────────────────────
   // 自動摘要（3 層瀑布：Microcompact → LLM Summary → Fallback Drop）
   // ─────────────────────────────────────────────────────────────────────────
-  private async autoSummarizeHistory(model: string, baseUrl: string): Promise<void> {
+  private async autoSummarizeHistory(model: string, baseUrl: string, force = false): Promise<void> {
     const cfg = vscode.workspace.getConfiguration('amiAiClaw');
     const enabled = cfg.get<boolean>('autoSummarizeHistory', true);
     const cfgThreshold = cfg.get<number>('autoSummarizeThreshold', 8000);
@@ -1992,15 +2061,13 @@ export class AgentExecutor {
     }
 
     // 觸發摘要的門檻：60% 不夠，需預留 tool defs (~7K tokens) + 程式碼密度差異 (3 vs 4 chars/token)
-    const threshold = this._modelContextLength > 0
-      ? Math.floor(this._modelContextLength * 0.45)
-      : cfgThreshold;
+    const threshold = this._computeCompactThreshold(this._agentMessages);
 
     const systemMessage = this._agentMessages[0];
     const remainingMessages = this._agentMessages.slice(1);
     const totalTokens = this._services.estimateTokens((systemMessage ? messageTokenText(systemMessage) : '') + remainingMessages.map((message) => messageTokenText(message)).join(''));
 
-    if (totalTokens < threshold) { return; }
+    if (!force && totalTokens < threshold) { return; }
 
     // Helper: post structured compact progress (replaces scattered agentStep calls)
     const postCompact = (phase: string, extra: Record<string, unknown> = {}) =>
@@ -2014,7 +2081,7 @@ export class AgentExecutor {
       const newTokens = this._services.estimateTokens((systemMessage ? messageTokenText(systemMessage) : '') + this._agentMessages.slice(1).map(m => messageTokenText(m)).join(''));
       stages.push('microcompact');
       postCompact('microcompact', { freed, tokensNow: newTokens });
-      if (newTokens < threshold) {
+      if (!force && newTokens < threshold) {
         postCompact('done', { tokensAfter: newTokens, stages, messagesBefore: remainingMessages.length, messagesAfter: this._agentMessages.length - 1 });
         return;
       }
@@ -2049,7 +2116,7 @@ export class AgentExecutor {
         const nowTokens = this._services.estimateTokens((systemMessage ? messageTokenText(systemMessage) : '') + this._agentMessages.slice(1).map(m => messageTokenText(m)).join(''));
         stages.push('l2l3');
         postCompact('l2l3', { freed: l23Saved, tokensNow: nowTokens });
-        if (nowTokens < threshold) {
+        if (!force && nowTokens < threshold) {
           postCompact('done', { tokensAfter: nowTokens, stages, messagesBefore: remainingMessages.length, messagesAfter: this._agentMessages.length - 1 });
           return;
         }
@@ -2107,6 +2174,7 @@ export class AgentExecutor {
       const c = m.content ?? '';
       return c !== MC_CLEARED
           && !String(c).startsWith('[影子督促')
+          && !String(c).startsWith(MODE_REMINDER_PREFIX)   // 模式提醒是每回合重送的短訊息，不值得進摘要
           && !isSummaryAnchor(m)
           && !isSummaryAck(m);
     });

@@ -13,6 +13,17 @@ const TOOLS = new Set([
   'lsp_document_symbols',
 ]);
 
+/**
+ * executeDefinitionProvider / executeReferenceProvider 可能回傳 Location 或 LocationLink（targetUri / targetRange），
+ * 先前一律當 Location 讀 loc.uri：遇到 LocationLink 時 uri 是 undefined，整個工具丟出「LSP 錯誤」。
+ */
+function formatLocation(loc: vscode.Location | vscode.LocationLink): string {
+  const link = loc as vscode.LocationLink;
+  const uri = link.targetUri ?? (loc as vscode.Location).uri;
+  const range = link.targetSelectionRange ?? link.targetRange ?? (loc as vscode.Location).range;
+  return `${vscode.workspace.asRelativePath(uri)}:${range.start.line + 1}:${range.start.character + 1}`;
+}
+
 export class LspProvider implements IToolProvider {
   readonly tools: ReadonlySet<string> = TOOLS;
 
@@ -46,13 +57,11 @@ export class LspProvider implements IToolProvider {
     const filePath = String(args.path ?? '');
     if (!filePath) return 'path 為必填';
     try {
-      const locs: vscode.Location[] = await vscode.commands.executeCommand(
+      const locs: Array<vscode.Location | vscode.LocationLink> = await vscode.commands.executeCommand(
         'vscode.executeDefinitionProvider', this._toUri(filePath, ctx), this._pos(args.line, args.col),
       ) ?? [];
       if (!locs.length) return '找不到定義（語言伺服器未回應或 symbol 無法解析）';
-      return locs.map(loc =>
-        `${vscode.workspace.asRelativePath(loc.uri)}:${loc.range.start.line + 1}:${loc.range.start.character + 1}`
-      ).join('\n');
+      return locs.map(formatLocation).join('\n');
     } catch (e) {
       return `LSP 錯誤：${e}`;
     }
@@ -65,15 +74,13 @@ export class LspProvider implements IToolProvider {
     if (!filePath) return 'path 為必填';
     const includeDecl = (args.include_declaration as boolean) !== false;
     try {
-      const locs: vscode.Location[] = await vscode.commands.executeCommand(
+      const locs: Array<vscode.Location | vscode.LocationLink> = await vscode.commands.executeCommand(
         'vscode.executeReferenceProvider',
         this._toUri(filePath, ctx), this._pos(args.line, args.col),
         { includeDeclaration: includeDecl },
       ) ?? [];
       if (!locs.length) return '找不到參考';
-      const lines = locs.map(loc =>
-        `${vscode.workspace.asRelativePath(loc.uri)}:${loc.range.start.line + 1}:${loc.range.start.character + 1}`
-      );
+      const lines = locs.map(formatLocation);
       return `共 ${lines.length} 個參考：\n${lines.join('\n')}`;
     } catch (e) {
       return `LSP 錯誤：${e}`;

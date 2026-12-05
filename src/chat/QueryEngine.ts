@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 import { findRelevantMemories } from '../memdir/findRelevantMemories';
 import { buildSystemPrompt, truncateMemoryIndex, buildPermissionModeNote, PermissionMode } from '../context/SystemPromptBuilder';
@@ -61,7 +62,8 @@ export interface QueryEngineServices {
     onResponseChunk: (chunk: string) => void,
     onThinkChunk?: (chunk: string) => void,
     onStats?: (tokens: number, tps: number) => void,
-    images?: string[]
+    images?: string[],
+    signal?: AbortSignal
   ) => Promise<string>;
   openaiCompatChatCallStream: (
     url: string,
@@ -70,7 +72,8 @@ export interface QueryEngineServices {
     tools: unknown[],
     onTextChunk?: (chunk: string) => void,
     onStats?: (tokens: number, tps: number) => void,
-    onThinkChunk?: (chunk: string) => void
+    onThinkChunk?: (chunk: string) => void,
+    signal?: AbortSignal
   ) => Promise<QueryEngineChatMessage>;
   getCopilotMultiplierById: (id: string) => string;
   /** 自動偵測目前可用的 GitHub Copilot 模型；未安裝/未登入時回傳 [] */
@@ -95,7 +98,8 @@ export interface QueryEngineServices {
     tools: unknown[],
     onThinkChunk?: (chunk: string) => void,
     onTextChunk?: (chunk: string) => void,
-    onStats?: (tokens: number, tps: number) => void
+    onStats?: (tokens: number, tps: number) => void,
+    signal?: AbortSignal
   ) => Promise<QueryEngineChatMessage>;
   executeTool?: (name: string, args: Record<string, unknown>) => Promise<string>;
   getToolIcon?: (name: string) => string;
@@ -146,7 +150,11 @@ export class QueryEngine {
     private readonly _services: QueryEngineServices
   ) {}
 
+  /** Ask 模式目前這次請求的 AbortController：Stop 時中止底層 HTTP 串流（先前只有 Copilot 路徑會被取消，Ollama / OpenAI 要等生成結束） */
+  private _askAbort: AbortController | null = null;
+
   public cancelSend(): void {
+    this._askAbort?.abort();
     if (this._pendingSendCts) {
       this._pendingSendCts.cancel();
       this._pendingSendCts.dispose();
@@ -282,9 +290,16 @@ export class QueryEngine {
     const activeSig = activeDoc && activeDoc.uri.scheme === 'file'
       ? `${activeDoc.uri.fsPath}:${activeDoc.version}`
       : 'none';
-    const rulesLen = (this._callbacks.getProjectRules?.() ?? '').length;
-    const ltmLen = this._callbacks.getLongTermMemory().length;
-    const cacheKey = `${providerId}|${depth}|${activeSig}|rules:${rulesLen}|ltm:${ltmLen}`;
+    // 用內容雜湊而不是長度：先前「同樣長度的編輯」（改一個字）會命中過期的快取長達 2 分鐘；persona 與開啟的分頁也納入
+    const persona = (cfg.get<string>('systemPrompt') ?? '').trim();
+    const tabSig = (vscode.window.tabGroups?.activeTabGroup?.tabs ?? []).map(t => (t.input as { uri?: vscode.Uri })?.uri?.fsPath ?? '').join(',');
+    const contentHash = crypto.createHash('sha1')
+      .update(this._callbacks.getProjectRules?.() ?? '').update('\u0000')
+      .update(this._callbacks.getLongTermMemory()).update('\u0000')
+      .update(persona).update('\u0000')
+      .update(tabSig)
+      .digest('hex').slice(0, 16);
+    const cacheKey = `${providerId}|${depth}|${activeSig}|${contentHash}`;
     const now = Date.now();
 
     if (stickyEnabled) {
@@ -410,6 +425,19 @@ export class QueryEngine {
         }
         if (resolved) { fpath = resolved; }
       }
+      // 只允許讀「工作區內」且非機密的檔案：先前接受絕對路徑與 `..`，prompt 裡一個 @C:/Users/x/.ssh/id_rsa
+      // （例如從 WhatsApp 或貼上的外部內容）就會被自動讀進 prompt
+      {
+        const pathMod = require('path') as typeof import('path');
+        const target = pathMod.resolve(fpath);
+        const insideWs = folders.some(f => {
+          const r = pathMod.relative(f.uri.fsPath, target);
+          return r === '' || (!r.startsWith('..') && !pathMod.isAbsolute(r));
+        });
+        const looksSecret = /(^|[\\/])(\.env(\..*)?|.*\.(pem|key|pfx|p12|keystore)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|\.npmrc|\.pypirc|credentials(\.json)?)$/i.test(target);
+        if (!insideWs) { skipped.push(`${rel} (工作區外，已略過)`); continue; }
+        if (looksSecret) { skipped.push(`${rel} (疑似機密檔案，已略過)`); continue; }
+      }
       try {
         const stat = await vscode.workspace.fs.stat(vscode.Uri.file(fpath));
         if (stat.type === vscode.FileType.Directory) {
@@ -528,6 +556,7 @@ export class QueryEngine {
       this._pendingSendCts.dispose();
       this._pendingSendCts = null;
     }
+    this._askAbort = new AbortController();
 
     try {
       try {
@@ -582,6 +611,11 @@ export class QueryEngine {
       });
     } catch (error: unknown) {
       chatHistory.pop();
+      if (this._askAbort?.signal.aborted) {
+        // 使用者按 Stop：不是錯誤，只結束串流顯示
+        this._callbacks.postToWebview({ type: 'streamAbort' });
+        return;
+      }
       this._callbacks.postToWebview({ type: 'error', text: error instanceof Error ? error.message : String(error) });
     }
   }
@@ -633,7 +667,10 @@ export class QueryEngine {
 
     // ── Ask 模式唯讀工具：當設定啟用且 services 已注入時，走 chat API + tools 迴圈 ──
     const askToolsEnabled = cfg.get<boolean>('askModeTools', true);
+    // 有附圖時不走工具迴圈：handleAskWithTools 不支援 images，圖片會被靜默丟掉（generate 路徑才有處理圖片）
+    const hasImages = Array.isArray(images) && images.length > 0;
     const canUseTools = askToolsEnabled
+      && !hasImages
       && this._services.ollamaChatCallStream
       && this._services.executeTool
       && this._services.agentTools;
@@ -670,7 +707,8 @@ export class QueryEngine {
           this._callbacks.postToWebview({ type: 'streamStats', tokens, tps });
           this._callbacks.trackUsage(model, tokens);
         },
-        (chunk) => this._callbacks.postToWebview({ type: 'thinkChunk', chunk, model })
+        (chunk) => this._callbacks.postToWebview({ type: 'thinkChunk', chunk, model }),
+        this._askAbort?.signal
       );
       return response.content ?? '';
     }
@@ -685,7 +723,8 @@ export class QueryEngine {
         this._callbacks.postToWebview({ type: 'streamStats', tokens, tps });
         this._callbacks.trackUsage(model, tokens);
       },
-      images
+      images,
+      this._askAbort?.signal
     );
   }
 
@@ -706,6 +745,8 @@ export class QueryEngine {
       'get_active_file', 'read_file', 'read_files', 'list_dir',
       'search_workspace', 'search_regex', 'agentic_file_search',
       'git_status', 'git_diff', 'git_log',
+      // contextDepth=full 的 digest 明確要求模型呼叫 read_workspace，但它先前不在這份名單內 → 在 Ask 模式被拒絕
+      'read_workspace', 'read_file_smart', 'grep_file', 'outline_file', 'file_info', 'diff_files', 'memory_read',
     ]);
     const allTools = (this._services.agentTools as Array<{ function?: { name?: string } }>) ?? [];
     // Agent 模式使用完整工具集；Ask 模式僅保留唯讀子集
@@ -716,7 +757,8 @@ export class QueryEngine {
     const permissionMode: PermissionMode = cfg.get<boolean>('agentAutoApproveWrite', false)
       ? 'yolo'
       : isAutoPilotActive() ? 'autopilot' : 'manual';
-    const modeNote = `${buildPermissionModeNote(permissionMode)}\n【互動模式】目前為：${isAgentMode ? 'Agent' : 'Ask'}`;
+    // Ask 模式是唯讀的：不要附上「所有寫入都會自動核准」這類 yolo 說明（與下方唯讀守則自相矛盾，會讓模型以為能寫）
+    const modeNote = `${isAgentMode ? buildPermissionModeNote(permissionMode) : '【權限】Ask 模式只能使用唯讀工具，不會執行任何寫入或指令。'}\n【互動模式】目前為：${isAgentMode ? 'Agent' : 'Ask'}`;
     const messages: QueryEngineChatMessage[] = [];
     if (systemContent.trim()) {
       const askOnlyGuide = isAgentMode ? `\n\n${modeNote}` : `\n\n${modeNote}\n\n## 工具使用守則（Ask 模式）\n你現在處於 ASK 模式（唯讀問答模式）：只能回答問題與分析，不能修改檔案或執行命令。\n- 你有唯讀工具：read_file、read_files、list_dir、search_workspace、search_regex、git_status、git_diff、git_log。\n- 任何修改檔案/執行命令的請求請拒絕並提示使用者切換到 🤖 Agent 模式。\n- 需要查看多個檔案時優先用 read_files 一次取得，避免連續 read_file。`;
@@ -738,6 +780,7 @@ export class QueryEngine {
     let finalText = '';
     this._callbacks.log(`[Ask tools] 開始 model=${model} isAgentMode=${isAgentMode} tools=${tools.length}/${allTools.length} steps=${MAX_STEPS}`);
     for (let step = 0; step < MAX_STEPS; step++) {
+      if (this._askAbort?.signal.aborted) { throw new Error('已取消'); }
       let response: QueryEngineChatMessage;
       // 最後一輪不再提供工具並要求直接作答：先前 6 輪全是 tool call 時迴圈結束、回傳空字串，使用者什麼都看不到
       const isLastStep = step === MAX_STEPS - 1;
@@ -764,11 +807,12 @@ export class QueryEngine {
             stepTools,
             onTextChunk,
             onStats,
-            onThinkChunk
+            onThinkChunk,
+            this._askAbort?.signal
           );
         } else {
           this._callbacks.log(`[Ask tools] step=${step} → Ollama model=${model} url=${baseUrl}`);
-          response = await this._services.ollamaChatCallStream!(baseUrl, model, messages, stepTools, onThinkChunk, onTextChunk, onStats);
+          response = await this._services.ollamaChatCallStream!(baseUrl, model, messages, stepTools, onThinkChunk, onTextChunk, onStats, this._askAbort?.signal);
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -789,7 +833,8 @@ export class QueryEngine {
               [],
               onTextChunk,
               onStats,
-              onThinkChunk
+              onThinkChunk,
+              this._askAbort?.signal
             );
             return fallbackResponse.content ?? '';
           }
@@ -797,7 +842,9 @@ export class QueryEngine {
             baseUrl, model, fullPrompt,
             (c) => this._callbacks.postToWebview({ type: 'assistantChunk', chunk: c }),
             (c) => this._callbacks.postToWebview({ type: 'thinkChunk', chunk: c }),
-            onStats
+            onStats,
+            undefined,
+            this._askAbort?.signal
           );
         }
         if (/no user query found/i.test(message) && step < MAX_STEPS - 1) {
@@ -1092,6 +1139,19 @@ export class QueryEngine {
     }
   }
 
+  /** `/compact` 指令：立即對目前對話做摘要壓縮（先前只是硬砍到最後 10 則，沒有任何摘要）。回傳歷史長度是否有變化。 */
+  public async compactNow(): Promise<boolean> {
+    const cfg = vscode.workspace.getConfiguration('amiAiClaw');
+    const urls = this._services.getOllamaUrls(cfg);
+    const raw = cfg.get<string>('model') ?? '';
+    const normalized = raw.startsWith('copilot/') ? `copilot::${raw.slice('copilot/'.length)}` : raw;
+    const { url, model } = isCopilotModel(normalized) ? { url: urls[0], model: normalized } : this._services.decodeOllamaModel(normalized, urls);
+    const hist = this._callbacks.getChatHistory();
+    const before = hist.length;
+    await this.autoSummarizeHistory(hist, model, url, true);
+    return hist.length !== before;
+  }
+
   /**
    * Ask 模式對話歷史自動摘要壓縮。
    * 超過 threshold tokens 時，將較舊的訊息壓縮為一則摘要。
@@ -1100,7 +1160,8 @@ export class QueryEngine {
   private async autoSummarizeHistory(
     chatHistory: QueryEngineChatMessage[],
     model: string,
-    baseUrl: string
+    baseUrl: string,
+    force = false
   ): Promise<void> {
     const cfg = vscode.workspace.getConfiguration('amiAiClaw');
     const enabled = cfg.get<boolean>('autoSummarizeHistory', true);
@@ -1122,7 +1183,7 @@ export class QueryEngine {
     if (chatHistory.length < 4) { return; }
 
     const totalTokens = this._services.estimateTokens(chatHistory.map(m => messageTokenText(m)).join(''));
-    if (totalTokens < threshold) { return; }
+    if (!force && totalTokens < threshold) { return; }
 
     // 保留最新 4 則，對前面的摘要
     const keepTail = chatHistory.slice(-4);

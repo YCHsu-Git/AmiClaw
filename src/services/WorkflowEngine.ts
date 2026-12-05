@@ -67,8 +67,19 @@ export function validateWorkflow(wf: Partial<Workflow>): asserts wf is Workflow 
     if (!wf.steps[i]?.prompt?.trim()) { throw new Error(`步驟 ${i + 1} 的 prompt 不得為空`); }
   }
 }
-function sanitizeName(name: string): string {
+/** 舊版檔名規則（僅保留 ASCII / 中文）：用來讀取既有檔案；新檔名見 sanitizeName */
+function legacySanitizeName(name: string): string {
   return name.replace(/[^a-zA-Z0-9_\-\u4e00-\u9fff]/g, '_').slice(0, 60);
+}
+
+/**
+ * 工作流程名稱 → 檔名。保留所有語系的文字（\p{L}\p{N}）；只要有任何字元被替換，就附加名稱雜湊：
+ * 先前日文 / 韓文 / 西里爾文名稱會全部變成 `______`，不同名稱互相覆蓋同一個檔案。
+ */
+function sanitizeName(name: string): string {
+  const cleaned = name.replace(/[^\p{L}\p{N}_\-]/gu, '_').slice(0, 60);
+  if (cleaned === name) { return cleaned; }
+  return `${cleaned}-${createHash('sha1').update(name).digest('hex').slice(0, 6)}`;
 }
 
 function workflowHash(wf: Workflow): string {
@@ -89,11 +100,15 @@ export async function saveWorkflow(workflow: Workflow): Promise<void> {
 }
 
 export async function loadWorkflow(name: string): Promise<Workflow | null> {
-  const file = path.join(getWorkflowsDir(), `${sanitizeName(name)}.json`);
-  try {
-    const raw = await fs.readFile(file, 'utf8');
-    return JSON.parse(raw) as Workflow;
-  } catch { return null; }
+  // 先找新檔名，再回退舊檔名（既有使用者已儲存的工作流程）
+  for (const base of [sanitizeName(name), legacySanitizeName(name)]) {
+    try {
+      const raw = await fs.readFile(path.join(getWorkflowsDir(), `${base}.json`), 'utf8');
+      const wf = JSON.parse(raw) as Workflow;
+      if (wf && wf.name === name) { return wf; }   // 舊檔名可能被別的名稱佔用：名稱不符就不是它
+    } catch { /* try next */ }
+  }
+  return null;
 }
 
 export async function listWorkflows(): Promise<Workflow[]> {
@@ -109,8 +124,14 @@ export async function listWorkflows(): Promise<Workflow[]> {
 }
 
 export async function deleteWorkflow(name: string): Promise<void> {
-  const file = path.join(getWorkflowsDir(), `${sanitizeName(name)}.json`);
-  try { await fs.unlink(file); } catch { /* ignore */ }
+  // 新舊兩種檔名都嘗試（只刪除名稱確實相符的檔案）
+  for (const base of [sanitizeName(name), legacySanitizeName(name)]) {
+    const file = path.join(getWorkflowsDir(), `${base}.json`);
+    try {
+      const wf = JSON.parse(await fs.readFile(file, 'utf8')) as Workflow;
+      if (wf && wf.name === name) { await fs.unlink(file); }
+    } catch { /* ignore */ }
+  }
 }
 
 // ── Run persistence (resume / cancel) ────────────────────────────────────────
@@ -226,7 +247,7 @@ async function _saveRun(run: WorkflowRun): Promise<void> {
 
 /** Build a coordinator prompt that runs a workflow's steps in sequence.
  *  When `run` is supplied, skips already-completed steps and shows progress. */
-export function buildWorkflowCoordinatorPrompt(workflow: Workflow, run?: WorkflowRun): string {
+export function buildWorkflowCoordinatorPrompt(workflow: Workflow, run?: WorkflowRun, forWorker = false): string {
   const doneSet = new Set((run?.stepResults ?? [])
     .filter(r => r.status === 'completed')
     .map(r => r.stepIndex));
@@ -242,6 +263,6 @@ export function buildWorkflowCoordinatorPrompt(workflow: Workflow, run?: Workflo
     return done ? prefix : `${prefix}：${s.prompt}`;
   }).join('\n');
 
-  return `執行工作流程「${workflow.name}」：\n${workflow.description}${resumeNote}${runIdNote}\n\n請依序執行以下 ${workflow.steps.length} 個步驟${startFrom > 0 ? `（跳過已完成的步驟 1–${startFrom}）` : ''}，每個步驟用 spawn_worker 委派執行：\n\n${stepList}\n\n每個步驟完成後，呼叫 workflow_step_done(run_id="${run?.runId ?? ''}", step_index=<步驟索引>, summary=<摘要>, status="completed"|"failed")。所有步驟完成後呼叫 coordinator_done 並摘要結果。`;
+  return `執行工作流程「${workflow.name}」：\n${workflow.description}${resumeNote}${runIdNote}\n\n請依序執行以下 ${workflow.steps.length} 個步驟${startFrom > 0 ? `（跳過已完成的步驟 1–${startFrom}）` : ''}，${forWorker ? '每個步驟直接使用你的工具完成（你是 Worker，沒有 spawn_worker 可用）' : '每個步驟用 spawn_worker 委派執行'}：\n\n${stepList}\n\n每個步驟完成後，呼叫 workflow_step_done(run_id="${run?.runId ?? ''}", step_index=<步驟索引>, summary=<摘要>, status="completed"|"failed")。所有步驟完成後${forWorker ? '呼叫 report_result 回報結果摘要' : '呼叫 coordinator_done 並摘要結果'}。`;
 }
 

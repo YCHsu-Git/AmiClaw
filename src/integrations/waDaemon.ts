@@ -229,7 +229,8 @@ class WaDaemon {
     this._connected = false;
     this._connecting = false;
     if (sock) {
-      try { await sock.logout(); } catch { /* ignore */ }
+      // 「中斷」只關閉連線，不登出：先前一律呼叫 sock.logout()，會清掉裝置綁定，下次連線必須重新掃 QR，
+      // 與回覆訊息（「已中斷 WhatsApp Web 連線」）不符。要完整解除綁定請用 whatsapp_connect 的 force 重新綁定流程。
       try { sock.end(undefined); } catch { /* ignore */ }
     }
     this._broadcast({ event: 'status', connected: false, connecting: false, phone: this._phone });

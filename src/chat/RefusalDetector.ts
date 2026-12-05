@@ -32,6 +32,32 @@ export interface ChoiceVerdict {
 }
 
 // ──────────────────────────────────────────────
+// Matching helpers
+// ──────────────────────────────────────────────
+
+const isWordChar = (c: string | undefined): boolean => !!c && /[a-z0-9_]/i.test(c);
+
+/**
+ * 子字串比對，但 ASCII 單字需符合「字界」：
+ * 舊版直接 includes，"should include" 會命中 "should i"、"truncate" 會命中 "run"，一般摘要因此被誤判成拒絕。
+ * 中文沒有空白分詞，不做字界檢查。
+ */
+function includesWord(hay: string, needle: string): boolean {
+  if (!needle) { return false; }
+  const needsLeft = isWordChar(needle[0]);
+  const needsRight = isWordChar(needle[needle.length - 1]);
+  let from = 0;
+  for (;;) {
+    const i = hay.indexOf(needle, from);
+    if (i < 0) { return false; }
+    const leftOk = !needsLeft || !isWordChar(hay[i - 1]);
+    const rightOk = !needsRight || !isWordChar(hay[i + needle.length]);
+    if (leftOk && rightOk) { return true; }
+    from = i + 1;
+  }
+}
+
+// ──────────────────────────────────────────────
 // Weighted pattern tables
 // ──────────────────────────────────────────────
 
@@ -256,38 +282,36 @@ export function detectRefusal(text: string): RefusalVerdict {
   const lower = text.toLowerCase();
 
   // Whitelist check
-  const whitelistHits = WHITELIST_PATTERNS.filter(w => lower.includes(w));
-  if (whitelistHits.length > 0) {
-    // 命中 whitelist → 強制非拒絕
-    return {
-      isRefusal: false,
-      score: 0,
-      category: null,
-      matched: [],
-      whitelistHits,
-    };
-  }
+  const whitelistHits = WHITELIST_PATTERNS.filter(w => includesWord(lower, w));
 
   let totalScore = 0;
   const matched: string[] = [];
   const categoryScores = new Map<RefusalCategory, number>();
 
+  const hits: Pattern[] = [];
   for (const pat of REFUSAL_PATTERNS) {
     let hit = false;
     if (pat.re) {
       hit = pat.re.test(text);
     } else if (pat.str) {
-      hit = lower.includes(pat.str);
+      hit = includesWord(lower, pat.str);
     }
-    if (hit) {
-      totalScore += pat.weight;
-      matched.push(pat.str ?? pat.re!.source);
-      const prev = categoryScores.get(pat.category) ?? 0;
-      categoryScores.set(pat.category, prev + pat.weight);
-    }
+    if (hit) { hits.push(pat); }
+  }
+  // 重疊的字串只算最長的那一個：「按照以下步驟」同時包含「以下步驟」，舊版會各計一次分（3 + 2），正常的步驟摘要輕易達到門檻
+  const plainHits = hits.filter(h => h.str);
+  const effective = hits.filter(h => !h.str || !plainHits.some(o => o !== h && o.str!.length > h.str!.length && o.str!.includes(h.str!)));
+  for (const pat of effective) {
+    totalScore += pat.weight;
+    matched.push(pat.str ?? pat.re!.source);
+    const prev = categoryScores.get(pat.category) ?? 0;
+    categoryScores.set(pat.category, prev + pat.weight);
   }
 
-  const isRefusal = totalScore >= REFUSAL_THRESHOLD;
+  // 命中 whitelist 不再「整段豁免」（先前只要出現「已成功」「example:」其中一個，真正的拒絕語句也會被放行），
+  // 而是把判定門檻提高：只有分數明顯偏高（多個強烈拒絕訊號）才仍視為拒絕
+  const needed = whitelistHits.length > 0 ? REFUSAL_THRESHOLD + 6 : REFUSAL_THRESHOLD;
+  const isRefusal = totalScore >= needed;
   const topCategory = ((): RefusalCategory | null => {
     let best: RefusalCategory | null = null;
     let bestScore = 0;
@@ -297,7 +321,7 @@ export function detectRefusal(text: string): RefusalVerdict {
     return best;
   })();
 
-  return { isRefusal, score: totalScore, category: topCategory, matched, whitelistHits: [] };
+  return { isRefusal, score: totalScore, category: topCategory, matched, whitelistHits };
 }
 
 /**
@@ -307,7 +331,7 @@ export function detectChoice(text: string): ChoiceVerdict {
   const lower = text.toLowerCase();
 
   // 先確認有動作動詞
-  const hasActionVerb = CHOICE_ACTION_VERBS.some(v => lower.includes(v));
+  const hasActionVerb = CHOICE_ACTION_VERBS.some(v => includesWord(lower, v));
   if (!hasActionVerb) {
     return { isChoice: false, score: 0, matched: [] };
   }
@@ -320,7 +344,7 @@ export function detectChoice(text: string): ChoiceVerdict {
     if (pat.re) {
       hit = pat.re.test(text);
     } else if (pat.str) {
-      hit = lower.includes(pat.str);
+      hit = includesWord(lower, pat.str);
     }
     if (hit) {
       score += pat.weight;

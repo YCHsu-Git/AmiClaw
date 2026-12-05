@@ -35,6 +35,21 @@ export function isOllamaModel(m: string): boolean {
 }
 
 /** decodeOllamaModel 的型別（由 TeamManagerServices 注入） */
+/**
+ * 判斷審核回覆是否「核准」：必須含有 [APPROVED]，且前面沒有否定語。
+ * 先前用 includes('[APPROVED]')：「not [APPROVED]」「不輸出 [APPROVED]」「尚未 [APPROVED]」這類否定句也會被當成核准，
+ * 審核流程等於形同虛設。
+ */
+export function isApproved(text: string): boolean {
+  const re = /\[APPROVED\]/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const before = text.slice(Math.max(0, m.index - 12), m.index);
+    if (!/(not|no|never|don'?t|without|不|未|沒|勿|非|尚未|不要|不可)\s*(output|include|emit|輸出|給出|寫|加上)?\s*[「"'`]?$/i.test(before)) { return true; }
+  }
+  return false;
+}
+
 export type DecodeOllamaFn = (modelId: string, fallbackUrls: string[]) => { url: string; model: string };
 
 /**
