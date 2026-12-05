@@ -12,10 +12,13 @@ import { TaskStore } from './TaskStore';
 import { HeartbeatService } from '../services/HeartbeatService';
 import {
   buildSessionNotes,
+  extractLlmSection,
+  withLlmSection,
   loadSessionNotes,
   saveSessionNotes,
   shouldUpdateNotes,
 } from '../services/SessionNotes';
+import { findRelevantMemories } from '../memdir/findRelevantMemories';
 import { appendTaskRecord, loadTaskHistory, formatTaskHistoryForPrompt } from '../services/TaskHistory';
 
 export interface AgentExecutorChatMessage {
@@ -46,11 +49,11 @@ export interface AgentExecutorCallbacks {
   recordAuditEntry: (tool: string, args: Record<string, unknown>, error: boolean) => void;
   expandFileMentions?: (prompt: string) => Promise<string>;
   /** Session Notes — 啟動時載入上次筆記（可空字串） */
-  getSessionNotes: () => Promise<string>;
+  getSessionNotes: (sessionId?: string) => Promise<string>;
   /** 取得目前未結案的 manage_todo 項目，供影子審查用途 */
   getAgentTodos?: () => Array<{id: number; text: string; done: boolean}>;
   /** Session Notes — Agent 執行中每 N 次工具呼叫後自動呼叫，持久化筆記 */
-  onSessionNotesUpdate: (notes: string) => Promise<void>;
+  onSessionNotesUpdate: (notes: string, sessionId?: string) => Promise<void>;
   /** 專案規則層（RULES.md）——必常注入，優先級高於記憶 */
   getProjectRules?: () => string;
   /** WA 觸發完成後自動回傳精簡結果（取代模型手動呼叫 whatsapp_send） */
@@ -67,7 +70,8 @@ export interface AgentExecutorServices {
     tools: unknown[],
     onThinkChunk?: (chunk: string) => void,
     onTextChunk?: (chunk: string) => void,
-    onStats?: (tokens: number, tps: number) => void
+    onStats?: (tokens: number, tps: number) => void,
+    signal?: AbortSignal
   ) => Promise<AgentExecutorChatMessage>;
   openaiCompatChatCallStream: (
     baseUrl: string,
@@ -76,12 +80,14 @@ export interface AgentExecutorServices {
     tools: unknown[],
     onTextChunk?: (chunk: string) => void,
     onStats?: (tokens: number, tps: number) => void,
-    onThinkChunk?: (chunk: string) => void
+    onThinkChunk?: (chunk: string) => void,
+    signal?: AbortSignal
   ) => Promise<AgentExecutorChatMessage>;
   copilotChatCallWithCts: (
     modelId: string,
     messages: AgentExecutorChatMessage[],
-    tools: unknown[]
+    tools: unknown[],
+    signal?: AbortSignal
   ) => Promise<AgentExecutorChatMessage>;
   /** 對 openai:: 相容端點預先探測/載入模型；用於在啟動階段就能改用其他候選模型，而非等到中途才失敗。 */
   preloadOpenAiCompatModel: (baseUrl: string, model: string) => Promise<{ ok: boolean; reason?: string }>;
@@ -104,11 +110,35 @@ const COMPACTABLE_TOOLS = new Set<string>([
   ...DEFAULT_COMPACTABLE_TOOLS,
 ]);
 const MC_CLEARED = '[舊工具結果已清除]';
+/** 自動摘要錨點訊息的開頭；壓縮 / fallback 必須識別並保護它 */
+const SUMMARY_PREFIX = '[自動摘要';
+const SUMMARY_ACK = '已了解先前對話的進度與重要資訊，繼續執行任務。';
 const MODE_REMINDER_PREFIX = '【模式提醒】';
 
 export class AgentExecutor {
   private _agentMessagesBySession: Record<string, AgentExecutorChatMessage[]> = { default: [] };
-  private _agentMessages: AgentExecutorChatMessage[] = this._agentMessagesBySession.default;
+  /** 目前「顯示中」的 session 的訊息（供 UI / 非執行中使用）。執行中請一律透過 _agentMessages 存取。 */
+  private _activeMessages: AgentExecutorChatMessage[] = this._agentMessagesBySession.default;
+  /** handleAgent 執行期間鎖定的 session id；非執行中為 null */
+  private _runSessionId: string | null = null;
+  private _runChatHistory: AgentExecutorChatMessage[] | null = null;
+  /**
+   * 執行中使用者切換分頁時，switchSession 只會換掉 _activeMessages；
+   * 這裡讓 handleAgent 一路操作「開始時那個 session」的訊息，不會把 assistant/tool/nudge 訊息寫進別的 session。
+   */
+  private get _agentMessages(): AgentExecutorChatMessage[] {
+    if (this._runSessionId) {
+      return (this._agentMessagesBySession[this._runSessionId] ??= []);
+    }
+    return this._activeMessages;
+  }
+  private set _agentMessages(value: AgentExecutorChatMessage[]) {
+    if (this._runSessionId) { this._agentMessagesBySession[this._runSessionId] = value; }
+    else { this._activeMessages = value; }
+  }
+  private _sessionKey(): string {
+    return this._runSessionId ?? this._callbacks.getActiveSessionId();
+  }
   private _modelContextLength = 0;   // 從 Ollama /api/show 取得的實際 context window（0 = 未知）
   private _agentRunning = false;
   private _agentCancel = false;
@@ -123,7 +153,11 @@ export class AgentExecutor {
   private _sessionToolCallCount = 0;
   private _sessionTaskDescription = '';
   private _sessionRecentErrors: string[] = [];
-  private _sessionNotesCache = '';  // 最後一次儲存的筆記（避免重複 I/O）
+  /** 最後一次儲存的筆記（避免重複 I/O），依 session 分開保存；存取一律走 _sessionNotesCache（使用目前執行 / 顯示中的 session） */
+  private _notesCacheBySession: Record<string, string> = {};
+  private _lastLlmMemoryCallCount = 0;  // 上次 LLM 背景摘要時的累計工具呼叫數
+  private get _sessionNotesCache(): string { return this._notesCacheBySession[this._sessionKey()] ?? ''; }
+  private set _sessionNotesCache(value: string) { this._notesCacheBySession[this._sessionKey()] = value; }
   // 影子督促人格（Monitor）：本次執行已介入的次數（斷路器上限見 SHADOW_MAX）
   private _shadowInterventions = 0;
   private _shadowJustInjected = false; // 督促注入後跳過下一輪的確認語審查
@@ -147,7 +181,7 @@ export class AgentExecutor {
   }
 
   public setAgentMessages(messages: AgentExecutorChatMessage[]): void {
-    this._agentMessages = messages;
+    this._activeMessages = messages;
     this._agentMessagesBySession[this._callbacks.getActiveSessionId()] = messages;
   }
 
@@ -228,6 +262,8 @@ export class AgentExecutor {
 
   public cancelAuto(): void {
     this._autoCancel = true;
+    // 自主模式正在執行某個 tick 時，一併中止該 tick（先前只設旗標，要等當前 tick 自然結束）
+    if (this._autoRunning && this._agentRunning) { this.cancelAgent(); }
   }
 
   private _setExpectedProgress(text: string, percent: number): void {
@@ -254,7 +290,48 @@ export class AgentExecutor {
    * 負責規劃和拆解任務。每次呼叫 spawn_worker 時，在隔離 context 內啟動一個
    * 擁有完整工具集的 Worker agent 並等待其完成，再把結果回傳給 Coordinator。
    */
+  /** 解析 tool call 參數：已是物件直接用；字串則 JSON.parse；損壞（或非物件）回傳 null，由呼叫端回報錯誤而不是整輪崩潰 */
+  private static _parseToolArgs(raw: unknown): Record<string, unknown> | null {
+    if (raw === undefined || raw === null || raw === '') { return {}; }
+    if (typeof raw === 'string') {
+      try {
+        const v = JSON.parse(raw) as unknown;
+        return v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null;
+      } catch { return null; }
+    }
+    return typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+  }
+
+  /** 可被 Stop 立即喚醒的 sleep（先前的 100 秒固定等待期間按 Stop 完全沒反應） */
+  private _sleepCancelable(ms: number): Promise<void> {
+    return new Promise<void>(resolve => {
+      const signal = this._abortController.signal;
+      if (signal.aborted) { resolve(); return; }
+      const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
+      const timer = setTimeout(done, ms);
+      signal.addEventListener('abort', done, { once: true });
+    });
+  }
+
+  /** 前置階段（preflight / ensureModelReady / 讀取筆記…）若拋例外，`_agentRunning` 會永遠卡在 true、後續任務全部排隊不執行 → 統一在這裡保底還原 */
+  private _resetRunStateAfterFailure(e: unknown): void {
+    this._callbacks.log('[AgentExecutor] 執行前置階段失敗：' + (e instanceof Error ? e.message : String(e)));
+    this._callbacks.postToWebview({ type: 'error', text: 'Agent 錯誤：' + (e instanceof Error ? e.message : String(e)) });
+    this._agentRunning = false; this._runSessionId = null; this._runChatHistory = null; this._agentCancel = false;
+    this._callbacks.setWaAgentMode(false);
+    this._callbacks.postToWebview({ type: 'agentStatus', running: false });
+    void this._processQueuedAgentTasks().catch(() => { /* ignore */ });
+  }
+
   public async handleCoordinator(userPrompt: string, modelOverride?: string, waTriggered = false): Promise<void> {
+    try {
+      await this._handleCoordinatorInner(userPrompt, modelOverride, waTriggered);
+    } catch (e) {
+      if (this._agentRunning) { this._resetRunStateAfterFailure(e); } else { throw e; }
+    }
+  }
+
+  private async _handleCoordinatorInner(userPrompt: string, modelOverride?: string, waTriggered = false): Promise<void> {
     if (this._queueAgentTask({ kind: 'coordinator', prompt: userPrompt, modelOverride, waTriggered })) {
       return;
     }
@@ -273,6 +350,13 @@ export class AgentExecutor {
     const { url: baseUrl, model } = normalizedModel.startsWith('copilot::')
       ? { url: urls[0], model: normalizedModel }
       : this._services.decodeOllamaModel(normalizedModel, urls);
+
+    // 在任何 await 之前就鎖定「這一輪屬於哪個 session」：執行中使用者可能切換分頁，
+    // 之後寫入歷史必須用這裡捕獲的引用，不能再讀 active session。
+    const coordSessionId = this._callbacks.getActiveSessionId();
+    const coordChatHistory = this._callbacks.getChatHistory();
+    const coordLtm = this._callbacks.getLongTermMemory();
+    const coordRules = this._callbacks.getProjectRules?.() ?? '';
 
     await this._callbacks.ensureModelReady(baseUrl, model);
 
@@ -346,13 +430,28 @@ export class AgentExecutor {
       '- 你自己不執行任何工具操作，只做規劃和協調',
       '- 每個 spawn_worker 的 task 描述要清晰具體',
       '- 複雜任務可以拆成多個連續的 spawn_worker 呼叫',
+      '- Worker 看不到本對話：與任務相關的先前結論、使用者偏好、長期記憶，請在 spawn_worker 的 context 欄位明確帶入',
       `- 工作區路徑：${vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd()}`,
+      ...(coordLtm ? ['', '## 長期記憶', coordLtm.slice(0, 4000)] : []),
+      ...(coordRules ? ['', '## Project Rules', coordRules.trim()] : []),
     ].join('\n');
+
+    // 先前的對話（Ask / Agent 共用的 per-session 歷史）：Coordinator 過去每輪都從空白開始，等於沒有記憶。
+    // 在推入本輪 user 訊息「之前」取樣，避免重複。
+    const priorTurns: AgentExecutorChatMessage[] = coordChatHistory
+      .slice(-12)
+      .filter(m => (m.role === 'user' || m.role === 'assistant') && String(m.content ?? '').trim() !== '')
+      .map(m => ({ role: m.role as 'user' | 'assistant', content: String(m.content).slice(0, 1500) }));
 
     const coordinatorMessages: AgentExecutorChatMessage[] = [
       { role: 'system', content: systemPrompt },
+      ...priorTurns,
       { role: 'user',   content: userPrompt },
     ];
+    // 本輪使用者訊息寫入共用歷史（與 handleAgent 一致），讓下一輪 / Ask 模式看得到
+    coordChatHistory.push({ role: 'user', content: userPrompt });
+    this._callbacks.postToWebview({ type: 'historyCount', count: coordChatHistory.length, sessionId: coordSessionId });
+    let coordFinalSummary = '';
 
     let workerCount = 0;
     const taskStore = new TaskStore();
@@ -367,17 +466,19 @@ export class AgentExecutor {
         let response: AgentExecutorChatMessage;
         try {
           if (model.startsWith('copilot::')) {
-            response = await this._services.copilotChatCallWithCts(model.slice('copilot::'.length), coordinatorMessages, coordinatorTools);
+            response = await this._services.copilotChatCallWithCts(model.slice('copilot::'.length), coordinatorMessages, coordinatorTools, this._abortController.signal);
           } else if (model.startsWith('openai::')) {
             response = await this._services.openaiCompatChatCallStream(
               baseUrl, model.slice('openai::'.length), coordinatorMessages, coordinatorTools,
               (c) => this._callbacks.postToWebview({ type: 'assistantChunk', chunk: c }),
+              undefined, undefined, this._abortController.signal,
             );
           } else {
             response = await this._services.ollamaChatCallStream(
               baseUrl, model, coordinatorMessages, coordinatorTools,
               undefined,
               (c) => this._callbacks.postToWebview({ type: 'assistantChunk', chunk: c }),
+              undefined, this._abortController.signal,
             );
           }
         } catch (err) {
@@ -390,16 +491,23 @@ export class AgentExecutor {
 
         if (!response.tool_calls?.length) {
           // Coordinator finished without calling coordinator_done — still done
+          if (!coordFinalSummary) { coordFinalSummary = String(response.content ?? ''); }
           break;
         }
 
         let allDone = false;
         for (const toolCall of response.tool_calls) {
           const fn = toolCall.function;
-          const args = (typeof fn.arguments === 'string' ? JSON.parse(fn.arguments) : fn.arguments) as Record<string, unknown>;
+          const args = AgentExecutor._parseToolArgs(fn.arguments);
+          if (args === null) {
+            // 每個 tool_call 都必須有對應的 tool 訊息，否則歷史會留下孤兒 tool_calls，下一輪 API 直接拒絕
+            coordinatorMessages.push({ role: 'tool', content: '錯誤：工具參數不是合法的 JSON 物件，請重新呼叫並提供正確參數。', tool_call_id: toolCall.id ?? fn.name });
+            continue;
+          }
 
           if (fn.name === 'coordinator_done') {
             const summary = String(args.summary ?? '');
+            coordFinalSummary = summary;
             this._callbacks.postToWebview({ type: 'agentStep', icon: '✅', title: `協調完成：${summary.slice(0, 80)}`, fullPath: '' });
             this._callbacks.postToWebview({ type: 'taskUpdate', tasks: taskStore.getAll() });
             coordinatorMessages.push({ role: 'tool', content: 'done', tool_call_id: toolCall.id ?? fn.name });
@@ -461,6 +569,11 @@ export class AgentExecutor {
     } catch (error) {
       this._callbacks.postToWebview({ type: 'error', text: 'Coordinator 錯誤：' + (error instanceof Error ? error.message : String(error)) });
     } finally {
+      // 把本輪結論寫回共用歷史（用開始時捕獲的引用，不受執行中切換分頁影響）
+      if (coordFinalSummary.trim()) {
+        coordChatHistory.push({ role: 'assistant', content: coordFinalSummary.slice(0, 4000) });
+        this._callbacks.postToWebview({ type: 'historyCount', count: coordChatHistory.length, sessionId: coordSessionId });
+      }
       this._agentRunning = false;
       this._agentCancel = false;
       this._setExpectedProgress(this._agentQueue.length > 0 ? this._queueStatusText(this._agentQueue.length) : '任務完成', this._agentQueue.length > 0 ? 90 : 100);
@@ -481,9 +594,10 @@ export class AgentExecutor {
   ): Promise<{ text: string; status: 'completed' | 'failed' | 'blocked' | 'error' }> {
     const { LLM_TOOLS, READONLY_TOOLS, REPORT_RESULT_TOOL, SEARCH_TOOLS_TOOL, searchExtraTools } = await import('../tools/ToolRegistry');
     const { loadWorkflow, listWorkflows, buildWorkflowCoordinatorPrompt,
-            createRun, loadRun, listRuns, saveRunStep, finalizeRun, cancelRun } = await import('../services/WorkflowEngine');
+            createRun, loadRun, listRuns, saveRunStep, finalizeRun, cancelRun, isRunFinished } = await import('../services/WorkflowEngine');
 
     const projectRules = this._callbacks.getProjectRules?.() ?? '';
+    const workerLtm = this._callbacks.getLongTermMemory();
     const roleLabel = role === 'explorer' ? 'Explorer（唯讀）' : 'Implementer（可寫入執行）';
     const workerSystemPrompt = [
       `你是 Worker Agent #${workerIdx}（角色：${roleLabel}）。`,
@@ -495,6 +609,8 @@ export class AgentExecutor {
       '1. 直接用工具完成任務，勿過多解說',
       '2. 完成後呼叫 report_result(status, summary, files_changed?)，summary 限 500 字',
       '3. 協調員只看 report_result 的摘要，不看工具輸出詳情',
+      `工作區路徑：${vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd()}`,
+      ...(workerLtm ? [`## 長期記憶\n${workerLtm.slice(0, 3000)}`] : []),
       ...(projectRules ? [`## Project Rules\n${projectRules.trim()}`] : []),
     ].join('\n');
 
@@ -520,21 +636,27 @@ export class AgentExecutor {
       // 單次模型呼叫 300s 上限：任何 provider 卡住時 Worker 以 error 結束，不會永遠停在 ⏳
       const WORKER_CALL_TIMEOUT_MS = 300_000;
       let _workerTimeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      // 每次呼叫自己的 AbortController：使用者按 Stop 或逾時時，都能真的中止底層 HTTP 請求（先前逾時只是放棄等待，請求仍在背後繼續跑）
+      const callAbort = new AbortController();
+      const onRunAbort = () => callAbort.abort();
+      this._abortController.signal.addEventListener('abort', onRunAbort, { once: true });
       try {
         const callPromise: Promise<AgentExecutorChatMessage> = model.startsWith('copilot::')
-          ? this._services.copilotChatCallWithCts(model.slice('copilot::'.length), workerMessages, activeLlmTools)
+          ? this._services.copilotChatCallWithCts(model.slice('copilot::'.length), workerMessages, activeLlmTools, callAbort.signal)
           : model.startsWith('openai::')
             ? this._services.openaiCompatChatCallStream(
                 baseUrl, model.slice('openai::'.length), workerMessages, activeLlmTools,
                 (c) => this._callbacks.postToWebview({ type: 'assistantChunk', chunk: c }),
+                undefined, undefined, callAbort.signal,
               )
             : this._services.ollamaChatCallStream(
                 baseUrl, model, workerMessages, activeLlmTools,
                 undefined, (c) => this._callbacks.postToWebview({ type: 'assistantChunk', chunk: c }),
+                undefined, callAbort.signal,
               );
         const timeoutPromise = new Promise<never>((_, reject) => {
           _workerTimeoutHandle = setTimeout(
-            () => reject(new Error(`模型呼叫逾時 (>${WORKER_CALL_TIMEOUT_MS / 1000}s)`)),
+            () => { callAbort.abort(); reject(new Error(`模型呼叫逾時 (>${WORKER_CALL_TIMEOUT_MS / 1000}s)`)); },
             WORKER_CALL_TIMEOUT_MS,
           );
         });
@@ -544,6 +666,7 @@ export class AgentExecutor {
         return { text: `Worker 錯誤：${err instanceof Error ? err.message : String(err)}`, status: 'error' };
       } finally {
         clearTimeout(_workerTimeoutHandle);
+        this._abortController.signal.removeEventListener('abort', onRunAbort);
       }
 
       workerMessages.push({ role: 'assistant', content: response.content ?? null, tool_calls: response.tool_calls });
@@ -552,7 +675,11 @@ export class AgentExecutor {
 
       for (const toolCall of response.tool_calls) {
         const fn = toolCall.function;
-        const args = (typeof fn.arguments === 'string' ? JSON.parse(fn.arguments) : fn.arguments) as Record<string, unknown>;
+        const args = AgentExecutor._parseToolArgs(fn.arguments);
+        if (args === null) {
+          workerMessages.push({ role: 'tool', content: '錯誤：工具參數不是合法的 JSON 物件，請重新呼叫並提供正確參數。', tool_call_id: toolCall.id ?? fn.name });
+          continue;
+        }
 
         // ── report_result: Worker summary → Coordinator (only visible output) ──
         if (fn.name === 'report_result') {
@@ -669,11 +796,17 @@ export class AgentExecutor {
           const stepIndex = Math.max(0, Number(args.step_index ?? 0));
           const status    = (String(args.status ?? 'completed')) as 'completed' | 'failed' | 'skipped';
           const summary   = String(args.summary ?? '').slice(0, 300);
-          const run = await saveRunStep(runId, { stepIndex, status, summary, completedAt: new Date().toISOString() });
-          if (!run) {
+          let run: Awaited<ReturnType<typeof saveRunStep>> = null;
+          let stepError = '';
+          try { run = await saveRunStep(runId, { stepIndex, status, summary, completedAt: new Date().toISOString() }); }
+          catch (e) { stepError = e instanceof Error ? e.message : String(e); }
+          if (stepError) {
+            workerMessages.push({ role: 'tool', content: `錯誤：${stepError}`, tool_call_id: toolCall.id ?? fn.name });
+          } else if (!run) {
             workerMessages.push({ role: 'tool', content: `找不到 Run "${runId}"`, tool_call_id: toolCall.id ?? fn.name });
           } else {
-            const allDone = run.currentStep >= run.totalSteps;
+            // 全部步驟都有結果且沒有失敗才算完成（先前以 currentStep 判斷：最後一步失敗也會被當成完成並覆蓋 paused）
+            const allDone = isRunFinished(run);
             if (allDone) { await finalizeRun(runId, 'completed'); }
             const msg = allDone
               ? `✅ Run "${runId}" 全部 ${run.totalSteps} 步已完成！請呼叫 coordinator_done 。`
@@ -701,9 +834,10 @@ export class AgentExecutor {
         this._callbacks.postToWebview({ type: 'agentStepDone', result: result.slice(0, 300), isError: false });
         workerMessages.push({ role: 'tool', content: result, tool_call_id: toolCall.id ?? fn.name });
 
-        if (workerMessages[workerMessages.length - 1]?.role === 'tool') {
-          workerMessages.push({ role: 'user', content: '工具已完成，請繼續執行任務。' });
-        }
+      }
+      // 本輪所有 tool 結果都已回覆後，才加一則 user 提示（先前每個 tool 後都插一則，造成 assistant → tool → user → tool 的亂序，OpenAI / Copilot 會拒絕）
+      if (workerMessages[workerMessages.length - 1]?.role === 'tool') {
+        workerMessages.push({ role: 'user', content: '工具已完成，請繼續執行任務。' });
       }
     }
 
@@ -714,14 +848,14 @@ export class AgentExecutor {
     if (!this._agentMessagesBySession[sessionId]) {
       this._agentMessagesBySession[sessionId] = [];
     }
-    this._agentMessages = this._agentMessagesBySession[sessionId];
-    this._postContextPercent();
+    this._activeMessages = this._agentMessagesBySession[sessionId];
+    this._postContextPercent(this._activeMessages);
   }
 
   public setAgentMessagesForSession(sessionId: string, messages: AgentExecutorChatMessage[]): void {
     this._agentMessagesBySession[sessionId] = messages;
     if (this._callbacks.getActiveSessionId() === sessionId) {
-      this._agentMessages = messages;
+      this._activeMessages = messages;
     }
   }
 
@@ -729,13 +863,15 @@ export class AgentExecutor {
     const cleared: AgentExecutorChatMessage[] = [];
     this._agentMessagesBySession[sessionId] = cleared;
     if (this._callbacks.getActiveSessionId() === sessionId) {
-      this._agentMessages = cleared;
+      this._activeMessages = cleared;
     }
     // 清除會話時重置 Session Notes 狀態
     this._sessionToolCallCount = 0;
     this._sessionTaskDescription = '';
     this._sessionRecentErrors = [];
-    this._sessionNotesCache = '';
+    this._lastLlmMemoryCallCount = 0;
+    delete this._notesCacheBySession[sessionId];
+    void saveSessionNotes('', sessionId); // 該 session 的筆記一併清掉，避免之後被當成「上次進度」注入
     this._notesQueue = []; // 清除未執行的筆記更新，避免寫入已清除 session 的舊資料
     this._carryover.reset();
     if (this._callbacks.getActiveSessionId() === sessionId) {
@@ -754,6 +890,21 @@ export class AgentExecutor {
     waTriggered = false,
     shadowModelOverride?: string,
   ): Promise<void> {
+    try {
+      await this._handleAgentInner(userPrompt, modelOverride, recordToShortTerm, waTriggered, shadowModelOverride);
+    } catch (e) {
+      // 主迴圈內部已有 try/catch/finally；能走到這裡的只有迴圈之前的 await 拋出的例外
+      if (this._agentRunning) { this._resetRunStateAfterFailure(e); } else { throw e; }
+    }
+  }
+
+  private async _handleAgentInner(
+    userPrompt: string,
+    modelOverride?: string,
+    recordToShortTerm = true,
+    waTriggered = false,
+    shadowModelOverride?: string,
+  ): Promise<void> {
     if (this._queueAgentTask({
       kind: 'agent',
       prompt: userPrompt,
@@ -766,6 +917,9 @@ export class AgentExecutor {
     }
 
     this._agentRunning = true;
+    this._runSessionId = this._callbacks.getActiveSessionId(); // 鎖定本次執行所屬 session：執行中切換分頁不可影響寫入目標
+    this._runChatHistory = this._callbacks.getChatHistory();
+    if (!this._agentMessagesBySession[this._runSessionId]) { this._agentMessagesBySession[this._runSessionId] = []; }
     this._agentCancel = false;
     this._agentProgress = 0;
     this._abortController = new AbortController(); // 每次 Agent 執行取得新的 AbortController
@@ -804,7 +958,7 @@ export class AgentExecutor {
         type: 'agentChunk',
         text: '\n**錯誤：Agent 模型未設定，請在 VS Code 設定中指定 amiAiClaw.model**\n',
       });
-      this._agentRunning = false;
+      this._agentRunning = false; this._runSessionId = null; this._runChatHistory = null;
       this._callbacks.postToWebview({ type: 'agentStatus', running: false });
       return;
     }
@@ -831,7 +985,7 @@ export class AgentExecutor {
         }
         if (!switched) {
           this._callbacks.postToWebview({ type: 'error', text: `Agent 錯誤：主要模型無法使用（${preflight.reason}），amiAiClaw.models 中沒有其他可用候選` });
-          this._agentRunning = false;
+          this._agentRunning = false; this._runSessionId = null; this._runChatHistory = null;
           this._callbacks.postToWebview({ type: 'agentStatus', running: false });
           return;
         }
@@ -841,18 +995,22 @@ export class AgentExecutor {
     this._callbacks.log(`handleAgent: decoded model="${model}" url="${baseUrl}"`);
     await this._callbacks.ensureModelReady(baseUrl, model);
 
-    // 查詢 context window；若尚未快取且非 Copilot，提前取一次，以便決定是否削減 system prompt
-    if (this._modelContextLength === 0 && !model.startsWith('copilot::')) {
+    // 查詢 context window（有 5 分鐘快取）；每次都重新取得，才能跟上「切換模型 / 修改 numCtx」，
+    // 否則 _modelContextLength 會永遠停在第一次的值，壓縮門檻與 UI 百分比全部失準。
+    if (!model.startsWith('copilot::')) {
       const ctxLen = await this._services.ollamaGetContextLength(baseUrl, model);
       if (ctxLen > 0) {
+        if (ctxLen !== this._modelContextLength) { this._callbacks.log(`handleAgent: context_length=${ctxLen}`); }
         this._modelContextLength = ctxLen;
-        this._callbacks.log(`handleAgent: context_length=${ctxLen}`);
       }
+    } else {
+      this._modelContextLength = 0;
     }
     // 小 context（≤16384）時跳過大型注入以避免 token 超限
     const _smallCtx = this._modelContextLength > 0 && this._modelContextLength <= 16384;
 
-    if (this._agentMessages.length === 0) {
+    // 空歷史、或還原後第一則不是 system（舊版持久化會把 system prompt 切掉）→ 都必須重建 system prompt
+    if (this._agentMessages.length === 0 || this._agentMessages[0].role !== 'system') {
       const workspaceFolders = vscode.workspace.workspaceFolders ?? [];
       const folderList = workspaceFolders.map((folder) => folder.uri.fsPath).join(', ') || process.cwd();
       const activeEditor = vscode.window.activeTextEditor;
@@ -904,7 +1062,7 @@ export class AgentExecutor {
       const ltm = this._callbacks.getLongTermMemory();
       const projectRules = this._callbacks.getProjectRules?.() ?? '';
       // Session Notes：載入上次筆記（若有），注入 system prompt 讓模型知道上次進度
-      const sessionNotes = await this._callbacks.getSessionNotes();
+      const sessionNotes = await this._callbacks.getSessionNotes(this._sessionKey());
       if (sessionNotes) {
         this._sessionNotesCache = sessionNotes;
         this._callbacks.log(`[SessionNotes] 注入上次筆記（${sessionNotes.length} bytes）`);
@@ -915,7 +1073,7 @@ export class AgentExecutor {
       const permissionMode: PermissionMode = cfg.get<boolean>('agentAutoApproveWrite', false)
         ? 'yolo'
         : isAutoPilotActive() ? 'autopilot' : 'manual';
-      this._agentMessages.push({
+      const systemPromptMessage: AgentExecutorChatMessage = {
         role: 'system',
         content: buildAgentSystemPrompt({
           folderList,
@@ -929,7 +1087,10 @@ export class AgentExecutor {
           recentTasks: recentTasks || undefined,
           permissionMode,
         }),
-      });
+      };
+      // 還原的歷史（已有 user/assistant 但缺 system）必須把 system 插在最前面，而不是接在最後
+      if (this._agentMessages.length === 0) { this._agentMessages.push(systemPromptMessage); }
+      else { this._agentMessages.unshift(systemPromptMessage); }
     } else {
       // 後續回合：原始 system prompt 已被推入 context 很久，弱模型（如 Qwen3 小參數量）容易因注意力衰減
       // 誤以為自己切回 Ask / 唯讀模式。每個新回合補一句簡短提醒（recency bias），並先移除舊提醒避免逐回合累積。
@@ -947,18 +1108,30 @@ export class AgentExecutor {
     // 先前只在新聊天第一回合記錄，後續任務的筆記仍指向第一個任務，且 taskGoal 從未被設定。
     this._sessionTaskDescription = userPrompt.slice(0, 400);
     this._carryover.setTaskGoal(userPrompt.replace(/\s+/g, ' ').trim().slice(0, 200));
+    // 本輪任務（供督促訊息引用）：不可從歷史「找最近的 user 訊息」——那會撈到上一則督促訊息，
+    // 文字逐輪巢狀（「工具已完成，請繼續執行任務：工具已完成…」），十幾步後真正的任務文字就消失了。
+    const currentTaskText = userPrompt.replace(/\s+/g, ' ').trim().slice(0, 200);
 
     const expandedPrompt = this._callbacks.expandFileMentions
       ? await this._callbacks.expandFileMentions(userPrompt)
       : userPrompt;
-    this._agentMessages.push({ role: 'user', content: expandedPrompt });
+    // 注入與本次需求相關的主題記憶（Ask 模式早就有；Agent 模式過去只看得到 MEMORY.md 索引文字，看不到記憶本體）
+    let relevantMemoryBlock = '';
+    try {
+      const relevant = await findRelevantMemories(userPrompt, 3);
+      if (relevant.length > 0) {
+        relevantMemoryBlock = '\n\n【相關長期記憶（依本次需求自動帶入，僅供參考）】\n'
+          + relevant.map(m => `- ${m.path}\n${m.excerpt.slice(0, 800)}`).join('\n\n');
+      }
+    } catch { /* 非致命 */ }
+    this._agentMessages.push({ role: 'user', content: expandedPrompt + relevantMemoryBlock });
     if (recordToShortTerm) {
-      const chatHistory = this._callbacks.getChatHistory();
+      const chatHistory = this._runChatHistory ?? this._callbacks.getChatHistory();
       chatHistory.push({ role: 'user', content: userPrompt });
       this._callbacks.postToWebview({
         type: 'historyCount',
         count: chatHistory.length,
-        sessionId: this._callbacks.getActiveSessionId(),
+        sessionId: this._runSessionId ?? this._callbacks.getActiveSessionId(),
       });
     }
 
@@ -970,6 +1143,7 @@ export class AgentExecutor {
       this._shadowInterventions = 0;
         this._shadowJustInjected = false;
       let _jsonToolErrRetries = 0; // retry counter for malformed tool-call JSON from Ollama
+      let _forcedContinues = 0;    // 「有未完成 todo 就強制續跑」的次數；過期 / 無法完成的 todo 不能讓 agent 無限燒 token
       for (let step = 0; step < 1000000000 && !this._agentCancel; step++) {
         this._setExpectedProgress(`Agent 執行中 (${step + 1} 輪)…`, this._estimateAgentProgress(step, this._agentQueue.length));
         let response: AgentExecutorChatMessage | undefined;
@@ -1022,10 +1196,10 @@ export class AgentExecutor {
         try {
           this._callbacks.log(`[Agent step=${step}] calling ${isOpenAICompat ? 'openaiCompat' : isOllama ? 'ollama' : 'copilot'} url=${baseUrl}`);
           response = model.startsWith('copilot::')
-            ? await this._services.copilotChatCallWithCts(model.slice('copilot::'.length), this._agentMessages, this._services.agentTools)
+            ? await this._services.copilotChatCallWithCts(model.slice('copilot::'.length), this._agentMessages, this._services.agentTools, this._abortController.signal)
             : isOpenAICompat
-              ? await this._services.openaiCompatChatCallStream(baseUrl, openAiModel, this._agentMessages, this._services.agentTools, onTextChunk, onStats, onThinkChunk)
-              : await this._services.ollamaChatCallStream(baseUrl, model, this._agentMessages, this._services.agentTools, onThinkChunk, onTextChunk, onStats);
+              ? await this._services.openaiCompatChatCallStream(baseUrl, openAiModel, this._agentMessages, this._services.agentTools, onTextChunk, onStats, onThinkChunk, this._abortController.signal)
+              : await this._services.ollamaChatCallStream(baseUrl, model, this._agentMessages, this._services.agentTools, onThinkChunk, onTextChunk, onStats, this._abortController.signal);
 
           if (response && !isOllama && !isOpenAICompat) {
             this._callbacks.trackUsage(
@@ -1035,9 +1209,14 @@ export class AgentExecutor {
             );
           }
         } catch (error) {
+          // 任何離開這個 catch 的路徑（break / continue / throw）都要先清掉思考計時器，
+          // 否則 setInterval 會永遠每 15 秒貼一次「LLM 思考中…」
+          if (_thinkTimerId) { clearInterval(_thinkTimerId); _thinkTimerId = undefined; }
           if (isOllama || isOpenAICompat) {
             this._callbacks.postToWebview({ type: 'streamAbort' });
           }
+          // 使用者按 Stop → 底層請求被中止而 reject：靜默結束，不當成錯誤
+          if (this._agentCancel) { break; }
           const message = error instanceof Error ? error.message : String(error);
           if (/does not support tools/i.test(message)) {
             this._callbacks.postToWebview({
@@ -1052,15 +1231,15 @@ export class AgentExecutor {
               this._callbacks.postToWebview({ type: 'streamStart', thinking: true });
             }
             response = model.startsWith('copilot::')
-              ? await this._services.copilotChatCallWithCts(model.slice('copilot::'.length), this._agentMessages, this._services.agentTools)
+              ? await this._services.copilotChatCallWithCts(model.slice('copilot::'.length), this._agentMessages, this._services.agentTools, this._abortController.signal)
               : isOpenAICompat
-                ? await this._services.openaiCompatChatCallStream(baseUrl, openAiModel, this._agentMessages, this._services.agentTools, onTextChunk, onStats, onThinkChunk)
-                : await this._services.ollamaChatCallStream(baseUrl, model, this._agentMessages, this._services.agentTools, onThinkChunk, onTextChunk, onStats);
+                ? await this._services.openaiCompatChatCallStream(baseUrl, openAiModel, this._agentMessages, this._services.agentTools, onTextChunk, onStats, onThinkChunk, this._abortController.signal)
+                : await this._services.ollamaChatCallStream(baseUrl, model, this._agentMessages, this._services.agentTools, onThinkChunk, onTextChunk, onStats, this._abortController.signal);
           } else if (/invalid tool call|unexpected end of json|malformed.*tool|tool.*json|json.*parse/i.test(message) && _jsonToolErrRetries < 5) {
             _jsonToolErrRetries++;
             this._callbacks.log(`[Agent] Ollama tool-call JSON 錯誤，第 ${_jsonToolErrRetries}/5 次重試，等待 100s… (${message.slice(0, 120)})`);
             this._callbacks.postToWebview({ type: 'agentStepProgress', text: `⚠️ 模型 tool-call JSON 格式錯誤，100s 後重試 (${_jsonToolErrRetries}/5)…` });
-            await new Promise(r => setTimeout(r, 100_000));
+            await this._sleepCancelable(100_000);
             if (this._agentCancel) break;
             if (isOllama || isOpenAICompat) {
               this._callbacks.postToWebview({ type: 'streamStart', thinking: true });
@@ -1078,10 +1257,10 @@ export class AgentExecutor {
               this._callbacks.postToWebview({ type: 'streamStart', thinking: true });
             }
             response = model.startsWith('copilot::')
-              ? await this._services.copilotChatCallWithCts(model.slice('copilot::'.length), this._agentMessages, this._services.agentTools)
+              ? await this._services.copilotChatCallWithCts(model.slice('copilot::'.length), this._agentMessages, this._services.agentTools, this._abortController.signal)
               : isOpenAICompat
-                ? await this._services.openaiCompatChatCallStream(baseUrl, openAiModel, this._agentMessages, this._services.agentTools, onTextChunk, onStats, onThinkChunk)
-                : await this._services.ollamaChatCallStream(baseUrl, model, this._agentMessages, this._services.agentTools, onThinkChunk, onTextChunk, onStats);
+                ? await this._services.openaiCompatChatCallStream(baseUrl, openAiModel, this._agentMessages, this._services.agentTools, onTextChunk, onStats, onThinkChunk, this._abortController.signal)
+                : await this._services.ollamaChatCallStream(baseUrl, model, this._agentMessages, this._services.agentTools, onThinkChunk, onTextChunk, onStats, this._abortController.signal);
           } else {
             throw error;
           }
@@ -1103,9 +1282,21 @@ export class AgentExecutor {
           }
           this._agentMessages.push({ role: 'assistant', content: response.content ?? null, tool_calls: response.tool_calls });
 
+          // 督促用的 user 訊息先暫存，等「所有 tool 結果」都回覆完才一起加入：
+          // 先前夾在 tool 結果之間（assistant → tool → user → tool），OpenAI / Copilot 會以訊息順序錯誤拒絕
+          const pendingNudges: string[] = [];
           for (const toolCall of response.tool_calls) {
             const fn = toolCall.function;
-            const args = (typeof fn.arguments === 'string' ? JSON.parse(fn.arguments) : fn.arguments) as Record<string, unknown>;
+            // 使用者已按 Stop：本輪剩餘的 tool call 不再執行（但仍要回覆 tool 訊息以維持歷史配對完整）
+            if (this._agentCancel) {
+              this._agentMessages.push({ role: 'tool', content: '（使用者已取消，未執行）', tool_call_id: toolCall.id ?? fn.name });
+              continue;
+            }
+            const args = AgentExecutor._parseToolArgs(fn.arguments);
+            if (args === null) {
+              this._agentMessages.push({ role: 'tool', content: '錯誤：工具參數不是合法的 JSON 物件（可能被截斷），請重新呼叫並提供正確參數。', tool_call_id: toolCall.id ?? fn.name });
+              continue;
+            }
             this._callbacks.postToWebview({
               type: 'agentStep',
               icon: this._services.getToolIcon(fn.name),
@@ -1149,6 +1340,7 @@ export class AgentExecutor {
               if (this._sessionRecentErrors.length > 10) this._sessionRecentErrors.shift();
             }
             if (shouldUpdateNotes(this._sessionToolCallCount)) {
+              const notesKey = this._sessionKey();
               const notes = buildSessionNotes(
                 {
                   carryover: this._carryover.getState(),
@@ -1159,7 +1351,7 @@ export class AgentExecutor {
                 this._sessionNotesCache,
               );
               this._sessionNotesCache = notes;
-              this._enqueueNotes(() => this._callbacks.onSessionNotesUpdate(notes));
+              this._enqueueNotes(() => this._callbacks.onSessionNotesUpdate(notes, notesKey));
             }
 
             const preview = result.length > 400 ? `${result.slice(0, 400)}\n…（已截斷）` : result;
@@ -1169,37 +1361,29 @@ export class AgentExecutor {
             // 大型檔案讀取後注入分析指令，避免 LLM 拿到大量資料後放棄不分析
             const isReadTool = ['read_file', 'read_file_smart', 'read_files', 'read_workspace'].includes(fn.name);
             if (isReadTool && result.length > 2000) {
-              const originalQ = this._agentMessages.find(m => m.role === 'user')?.content ?? '';
-              this._agentMessages.push({
-                role: 'user',
-                content: `以上是工具回傳的檔案內容。請立即根據內容完成任務：${typeof originalQ === 'string' ? originalQ.slice(0, 200) : ''}\n\n**不要描述你能做什麼，直接分析並給出結論。**`,
-              });
+              pendingNudges.push(`以上是工具回傳的檔案內容。請立即根據內容完成任務：${currentTaskText}\n\n**不要描述你能做什麼，直接分析並給出結論。**`);
             }
             // 工具停頓督促：完成後耗時超過門檻，注入催促訊息防止 agent 停滯
             if (AgentExecutor.STALL_MONITORED_TOOLS.has(fn.name) && _toolElapsedMs > AgentExecutor.TOOL_STALL_MS && !isError) {
               const stallSec = Math.round(_toolElapsedMs / 1000);
               this._callbacks.log(`[StallMonitor] ${fn.name} 耗時 ${stallSec}s，注入催促`);
-              this._agentMessages.push({
-                role: 'user',
-                content: `上一個工具 ${fn.name} 花了 ${stallSec} 秒才完成。結果已就緒，請立即繼續執行任務，禁止重複呼叫相同工具讀取已取得的資料。`,
-              });
+              pendingNudges.push(`上一個工具 ${fn.name} 花了 ${stallSec} 秒才完成。結果已就緒，請立即繼續執行任務，禁止重複呼叫相同工具讀取已取得的資料。`);
             }
 
             if (recordToShortTerm) {
-              const chatHistory = this._callbacks.getChatHistory();
+              const chatHistory = this._runChatHistory ?? this._callbacks.getChatHistory();
               chatHistory.push({ role: 'assistant', content: preview });
               this._callbacks.postToWebview({
                 type: 'historyCount',
                 count: chatHistory.length,
-                sessionId: this._callbacks.getActiveSessionId(),
+                sessionId: this._runSessionId ?? this._callbacks.getActiveSessionId(),
               });
             }
           }
+          for (const nudge of pendingNudges) { this._agentMessages.push({ role: 'user', content: nudge }); }
           // Qwen3/Llama4 Jinja templates require a user message; inject one if last is 'tool'
           if (this._agentMessages[this._agentMessages.length - 1]?.role === 'tool') {
-            const _lastUser = [...this._agentMessages].reverse().find(m => m.role === 'user');
-            const _task = typeof _lastUser?.content === 'string' ? _lastUser.content.slice(0, 200) : '';
-            this._agentMessages.push({ role: 'user', content: `工具已完成，請繼續執行任務：${_task || '根據上下文繼續'}` });
+            this._agentMessages.push({ role: 'user', content: `工具已完成，請繼續執行任務：${currentTaskText || '根據上下文繼續'}` });
           }
           continue;
         }
@@ -1273,12 +1457,12 @@ export class AgentExecutor {
         this._agentMessages.push({ role: 'assistant', content: rawText });
 
         if (recordToShortTerm) {
-          const chatHistory = this._callbacks.getChatHistory();
+          const chatHistory = this._runChatHistory ?? this._callbacks.getChatHistory();
           chatHistory.push({ role: 'assistant', content: text || rawText });
           this._callbacks.postToWebview({
             type: 'historyCount',
             count: chatHistory.length,
-            sessionId: this._callbacks.getActiveSessionId(),
+            sessionId: this._runSessionId ?? this._callbacks.getActiveSessionId(),
           });
         }
 
@@ -1367,7 +1551,7 @@ export class AgentExecutor {
           }
         }
         // Hard guard: never stop while manage_todo items are still uncompleted
-        if (_pendingTodos.length > 0 && !this._agentCancel) {
+        if (_pendingTodos.length > 0 && !this._agentCancel && ++_forcedContinues <= AgentExecutor.MAX_FORCED_CONTINUES) {
           const undoneTasks = _pendingTodos.map(t => `  #${t.id}: ${t.text}`).join('\n');
           this._callbacks.postToWebview({
             type: 'agentStepProgress',
@@ -1402,6 +1586,7 @@ export class AgentExecutor {
       }
       // Session Notes：任務完成時強制儲存一次（確保最終狀態持久化）
       if (this._sessionToolCallCount > 0) {
+        const notesKey = this._sessionKey();
         const notes = buildSessionNotes(
           {
             carryover: this._carryover.getState(),
@@ -1412,13 +1597,15 @@ export class AgentExecutor {
           this._sessionNotesCache,
         );
         this._sessionNotesCache = notes;
-        this._enqueueNotes(() => this._callbacks.onSessionNotesUpdate(notes));
+        this._enqueueNotes(() => this._callbacks.onSessionNotesUpdate(notes, notesKey));
       }
       // 背景 LLM 記憶更新（fire-and-forget，不阻塞使用者下一次輸入）
-      if (this._sessionToolCallCount >= AgentExecutor.LLM_MEMORY_MIN_CALLS && !this._agentCancel) {
-        this._enqueueNotes(() => this._updateSessionMemoryWithLLM(model, baseUrl));
+      // 排程當下就鎖定 session：背景任務執行時使用者可能已切到別的對話
+      const notesKeyForLlm = this._sessionKey();
+      if (this._sessionToolCallCount - this._lastLlmMemoryCallCount >= AgentExecutor.LLM_MEMORY_MIN_CALLS && !this._agentCancel) {
+        this._enqueueNotes(() => this._updateSessionMemoryWithLLM(model, baseUrl, notesKeyForLlm));
       }
-      this._agentRunning = false;
+      this._agentRunning = false; this._runSessionId = null; this._runChatHistory = null;
       this._agentCancel = false;
       this._setExpectedProgress(this._agentQueue.length > 0 ? this._queueStatusText(this._agentQueue.length) : '任務完成', this._agentQueue.length > 0 ? 90 : 100);
       this._callbacks.setWaAgentMode(false);
@@ -1439,11 +1626,14 @@ export class AgentExecutor {
    * 移植自 claude-code SessionMemory：使用 LLM 從近期訊息中抽取結構化記憶。
    * 透過 _enqueueNotes 以 fire-and-forget 方式執行，不阻塞主流程。
    */
-  private async _updateSessionMemoryWithLLM(model: string, baseUrl: string): Promise<void> {
-    if (this._sessionToolCallCount < AgentExecutor.LLM_MEMORY_MIN_CALLS) { return; }
+  private async _updateSessionMemoryWithLLM(model: string, baseUrl: string, sessionKey: string): Promise<void> {
+    // 距離上次 LLM 摘要至少又累積 N 次工具呼叫才更新（先前用「累計值 >= N」，導致之後每一輪——連純聊天都會——
+    // 各排一次背景 LLM 呼叫，與使用者下一個請求搶資源，Copilot / OpenAI 還會白耗額度）
+    if (this._sessionToolCallCount - this._lastLlmMemoryCallCount < AgentExecutor.LLM_MEMORY_MIN_CALLS) { return; }
+    this._lastLlmMemoryCallCount = this._sessionToolCallCount;
 
-    // 集近期訊息，跳過 system，截斷大型 tool 結果
-    const recentMsgs = this._agentMessages
+    // 集近期訊息，跳過 system，截斷大型 tool 結果（用排程時鎖定的 session，而不是此刻顯示中的那個）
+    const recentMsgs = (this._agentMessagesBySession[sessionKey] ?? [])
       .filter(m => m.role !== 'system')
       .slice(-28)
       .map(m => {
@@ -1454,8 +1644,10 @@ export class AgentExecutor {
     if (recentMsgs.length < 2) { return; }
 
     const msgContext = recentMsgs.join('\n\n').slice(0, 5500);
-    const prevSummary = this._sessionNotesCache
-      ? `\n\n## 既有筆記（請更新而非重複）\n${this._sessionNotesCache.slice(0, 800)}`
+    const currentNotes = this._notesCacheBySession[sessionKey] ?? '';
+    const prevLlm = extractLlmSection(currentNotes);
+    const prevSummary = prevLlm
+      ? `\n\n## 既有筆記（請更新而非重複）\n${prevLlm.slice(0, 1500)}`
       : '';
 
     const prompt = [
@@ -1494,9 +1686,11 @@ export class AgentExecutor {
     if (!raw.trim()) { return; }
 
     const ts = new Date().toISOString().replace('T', ' ').slice(0, 16);
-    const enriched = `# Session Memory\n_🤖 LLM 背景摘要 · ${ts} · ${this._sessionToolCallCount} 次工具呼叫_\n\n${raw.trim()}`;
-    this._sessionNotesCache = enriched;
-    await this._callbacks.onSessionNotesUpdate(enriched);
+    // 寫成結構化筆記中的獨立區段（withLlmSection），不再整份覆寫：先前這裡會把 buildSessionNotes 的 Task / Errors 等區段全部洗掉
+    const llmText = `_🤖 ${ts} · ${this._sessionToolCallCount} 次工具呼叫_\n\n${raw.trim()}`;
+    const merged = withLlmSection(this._notesCacheBySession[sessionKey] ?? '', llmText);
+    this._notesCacheBySession[sessionKey] = merged;
+    await this._callbacks.onSessionNotesUpdate(merged, sessionKey);
   }
 
   private _enqueueNotes(updater: () => Promise<void>): void {
@@ -1518,6 +1712,8 @@ export class AgentExecutor {
 
   /** 影子督促人格單次執行的最大介入次數（斷路器），防止無限追問。 */
   private static readonly SHADOW_MAX = 10;
+  /** 因未完成 todo 而強制續跑的上限（超過就收尾） */
+  private static readonly MAX_FORCED_CONTINUES = 6;
   /** 工具停頓門檻（ms）：思考/讀取/搜索超過此時間視為停頓，顯示進度並於完成後催促。 */
   private static readonly TOOL_STALL_MS = 30_000;
   private static readonly STALL_MONITORED_TOOLS = new Set([
@@ -1627,8 +1823,13 @@ export class AgentExecutor {
         return null;
       }
       try {
-        const m = raw.match(/```(?:json)?\s*([\s\S]*?)```/) ?? [null, null];
-        const jsonStr = (m[1] ?? raw).trim();
+        // 先剝掉 <think>…</think>（含內嵌推理的模型），再擷取第一個 {...}：先前直接 JSON.parse(整段原文) 對這類模型必定失敗，
+        // 失敗就把影子督促停用到整個 run 結束
+        const cleaned = raw.replace(/<think>[\s\S]*?<\/think>/gi, '');
+        const fenced = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/);
+        const braceStart = cleaned.indexOf('{');
+        const braceEnd = cleaned.lastIndexOf('}');
+        const jsonStr = (fenced?.[1] ?? (braceStart >= 0 && braceEnd > braceStart ? cleaned.slice(braceStart, braceEnd + 1) : cleaned)).trim();
         const parsed = JSON.parse(jsonStr) as { complete?: boolean; missing?: string; nextInstruction?: string };
         return {
           complete: parsed.complete !== false,  // 僅在明確 false 時判定未完成
@@ -1708,6 +1909,8 @@ export class AgentExecutor {
       if (m.role === 'user') break; // 上一個使用者訊息之後的回應才算
       if (m.role === 'assistant' && m.content && !m.tool_calls?.length) {
         const txt = typeof m.content === 'string' ? m.content : '';
+        // 否定句（尚未完成 / 還沒完成 / 未能完成 / not finished / not done）不算完成：先前 `任務.{0,4}完成` 會把「任務尚未完成」誤判為完成
+        if (/(尚未|還沒|沒有|未能|未|無法|不).{0,3}完成|not\s+(yet\s+)?(done|finished|complete)/i.test(txt)) { return false; }
         return /任務.{0,4}完成|DONE\b|all done|finished\b|已完成|完成了|大功告成/i.test(txt);
       }
     }
@@ -1743,39 +1946,30 @@ export class AgentExecutor {
   // 仿 OpenHarness microcompact_messages()
   // ─────────────────────────────────────────────────────────────────────────
   private _microcompact(keepRecent = 5): number {
-    // 收集所有可壓縮工具結果的 tool_call_id（依工具名稱或內容大小判斷）
-    const toolNameById = new Map<string, string>();
-    const resultContentById = new Map<string, string>();
-    const orderedIds: string[] = [];
-
+    // tool 訊息的 tool_call_id 在 Ollama（工具呼叫無 id）時退回工具名稱，同名工具會共用同一個 key。
+    // 因此不能以 id 當集合 key 清除（會連最新的結果一起清掉），改用「訊息位置」判斷：只保留最後 keepRecent 筆可壓縮結果。
+    const toolNameByKey = new Map<string, string>();
     for (const msg of this._agentMessages) {
       if (msg.tool_calls) {
-        for (const tc of msg.tool_calls) {
-          const id = tc.id ?? tc.function.name;
-          orderedIds.push(id);
-          toolNameById.set(id, tc.function.name);
-        }
-      }
-      if (msg.role === 'tool' && msg.tool_call_id) {
-        resultContentById.set(msg.tool_call_id, msg.content ?? '');
+        for (const tc of msg.tool_calls) { toolNameByKey.set(tc.id ?? tc.function.name, tc.function.name); }
       }
     }
 
-    const compactableIds = orderedIds.filter(id => {
-      const name = toolNameById.get(id) ?? '';
-      const content = resultContentById.get(id) ?? '';
-      return COMPACTABLE_TOOLS.has(name) || content.length >= COMPACTABLE_TOOL_RESULT_CHARS;
+    const compactableIdx: number[] = [];
+    this._agentMessages.forEach((msg, i) => {
+      if (msg.role !== 'tool' || msg.content === MC_CLEARED) { return; }
+      const name = toolNameByKey.get(msg.tool_call_id ?? '') ?? '';
+      const content = msg.content ?? '';
+      if (COMPACTABLE_TOOLS.has(name) || content.length >= COMPACTABLE_TOOL_RESULT_CHARS) { compactableIdx.push(i); }
     });
 
-    if (compactableIds.length <= keepRecent) { return 0; }
+    if (compactableIdx.length <= keepRecent) { return 0; }
 
-    const clearSet = new Set(compactableIds.slice(0, compactableIds.length - keepRecent));
     let tokensSaved = 0;
-    for (const msg of this._agentMessages) {
-      if (msg.role === 'tool' && msg.tool_call_id && clearSet.has(msg.tool_call_id) && msg.content !== MC_CLEARED) {
-        tokensSaved += estimateTokensRough(msg.content ?? '');
-        msg.content = MC_CLEARED;
-      }
+    for (const i of compactableIdx.slice(0, compactableIdx.length - keepRecent)) {
+      const msg = this._agentMessages[i];
+      tokensSaved += estimateTokensRough(msg.content ?? '');
+      msg.content = MC_CLEARED;
     }
     return tokensSaved;
   }
@@ -1862,15 +2056,23 @@ export class AgentExecutor {
     } // end !_isOllamaModel
 
     const dropFallback = (messages: AgentExecutorChatMessage[]) => {
-      let trimmed = messages;
-      while (trimmed.length > 2 && this._services.estimateTokens((systemMessage ? messageTokenText(systemMessage) : '') + trimmed.map((message) => messageTokenText(message)).join('')) >= threshold) {
+      // 保護開頭：原始任務（首則 user）或既有摘要錨點（+ 其 assistant 確認）永遠不丟，
+      // 否則一旦 fallback 觸發，agent 就會連「自己在做什麼」都忘記。
+      let keep = messages[0]?.role === 'user' ? 1 : 0;
+      if (keep === 1 && String(messages[0].content ?? '').startsWith(SUMMARY_PREFIX) && messages[1]?.role === 'assistant') { keep = 2; }
+      const head = messages.slice(0, keep);
+      let rest = messages.slice(keep);
+      const estimateAll = (list: AgentExecutorChatMessage[]) =>
+        this._services.estimateTokens((systemMessage ? messageTokenText(systemMessage) : '') + list.map((message) => messageTokenText(message)).join(''));
+      while (rest.length > 2 && estimateAll([...head, ...rest]) >= threshold) {
         let dropCount = 1;
-        while (dropCount < trimmed.length && trimmed[dropCount].role === 'tool') { dropCount++; }
-        trimmed = trimmed.slice(dropCount);
-        while (trimmed.length > 0 && trimmed[0].role === 'tool') { trimmed = trimmed.slice(1); }
+        while (dropCount < rest.length && rest[dropCount].role === 'tool') { dropCount++; }
+        rest = rest.slice(dropCount);
+        while (rest.length > 0 && rest[0].role === 'tool') { rest = rest.slice(1); }
       }
+      let trimmed = [...head, ...rest];
       // If still over threshold with ≤2 messages, truncate large tool results
-      if (this._services.estimateTokens((systemMessage ? messageTokenText(systemMessage) : '') + trimmed.map(m => messageTokenText(m)).join('')) >= threshold) {
+      if (estimateAll(trimmed) >= threshold) {
         for (const msg of trimmed) {
           if (msg.role === 'tool' && (msg.content?.length ?? 0) > 4000) {
             msg.content = msg.content!.slice(0, 4000) + '\n…（截斷）';
@@ -1882,7 +2084,7 @@ export class AgentExecutor {
         trimmed = [{ role: 'user', content: '[上下文已壓縮，請繼續執行任務]' }, ...trimmed];
       }
       this._agentMessages = [systemMessage, ...trimmed];
-      this._agentMessagesBySession[this._callbacks.getActiveSessionId()] = this._agentMessages;
+      this._agentMessagesBySession[this._sessionKey()] = this._agentMessages;
     };
 
     if (!enabled) { dropFallback(remainingMessages);
@@ -1894,12 +2096,18 @@ export class AgentExecutor {
     let splitAt = Math.max(remainingMessages.length - 4, 0);
     while (splitAt > 0 && remainingMessages[splitAt].role === 'tool') { splitAt--; }
     const keepTail = remainingMessages.slice(splitAt);
+    // 既有的摘要錨點（上一次壓縮的結果）：不可丟棄，必須併入這次摘要，否則第二次壓縮後更早的內容就全部遺失
+    const headMessages = remainingMessages.slice(0, splitAt);
+    const isSummaryAnchor = (m: AgentExecutorChatMessage) => m.role === 'user' && String(m.content ?? '').startsWith(SUMMARY_PREFIX);
+    const isSummaryAck = (m: AgentExecutorChatMessage) => m.role === 'assistant' && m.content === SUMMARY_ACK;
+    const prevSummaryText = headMessages.filter(isSummaryAnchor).map(m => String(m.content ?? '')).join('\n\n').slice(0, 8000);
     // Fix 3: 排除無意義佔位符，避免浪費 LLM 摘要額度
-    const toSummarize = remainingMessages.slice(0, splitAt).filter(m => {
+    const toSummarize = headMessages.filter(m => {
       const c = m.content ?? '';
       return c !== MC_CLEARED
           && !String(c).startsWith('[影子督促')
-          && !String(c).startsWith('[自動摘要');  // 保護摘要錨點（Fix 5）
+          && !isSummaryAnchor(m)
+          && !isSummaryAck(m);
     });
     if (toSummarize.length < 2) {
       // Too few old messages to summarize; truncate oversized tool results to free context
@@ -1943,13 +2151,30 @@ export class AgentExecutor {
 
 **再次提醒：禁止呼叫工具，只輸出 <分析>...</分析> 和 <摘要>...</摘要>。**`;
 
+    // 摘要輸入：由「新」到「舊」挑選訊息直到字元預算用完，預算不足時丟棄最舊的（最新的使用者意圖最重要）。
+    // 預算依 context window 調整：摘要呼叫本身也必須塞進同一個視窗。
+    const charBudget = this._modelContextLength > 0
+      ? Math.max(6000, Math.min(20000, Math.floor(this._modelContextLength * 0.5)))
+      : 12000;
+    const perMessageCap = (role: string) => role === 'user' ? 2000 : role === 'tool' ? 2000 : 1000;
+    const transcriptLines: string[] = [];
+    let usedChars = 0;
+    for (let i = toSummarize.length - 1; i >= 0; i--) {
+      const m = toSummarize[i];
+      const line = `[${m.role}]: ${(m.content ?? '').slice(0, perMessageCap(m.role))}`;
+      if (usedChars + line.length > charBudget && transcriptLines.length > 0) { break; }
+      transcriptLines.unshift(line);
+      usedChars += line.length;
+    }
+    const prevSummaryBlock = prevSummaryText
+      ? `\n\n以下是【先前的摘要】（必須完整保留其中仍然有效的資訊，並與新對話合併成「一份」新摘要）：\n\n${prevSummaryText}\n`
+      : '';
+
     const summaryMessages: AgentExecutorChatMessage[] = [
       { role: 'system', content: '你是對話摘要助手，只輸出繁體中文純文字，禁止呼叫工具。' },
       {
         role: 'user',
-        content: compactPrompt + '\n\n以下是要摘要的對話記錄：\n\n'
-          // Fix 4: tool 結果保留更大視窗（3000），其他訊息維持 600，避免截斷關鍵程式碼
-          + toSummarize.map(m => `[${m.role}]: ${(m.content ?? '').slice(0, m.role === 'tool' ? 3000 : 600)}`).join('\n\n').slice(0, 12000),
+        content: compactPrompt + prevSummaryBlock + '\n\n以下是要摘要的對話記錄：\n\n' + transcriptLines.join('\n\n'),
       },
     ];
 
@@ -1987,12 +2212,12 @@ export class AgentExecutor {
     }
     this._agentMessages = [
       systemMessage,
-      { role: 'user', content: `[自動摘要 — 先前 ${toSummarize.length} 則對話重點]\n${summary}${carryoverText}` },
-      { role: 'assistant', content: '已了解先前對話的進度與重要資訊，繼續執行任務。' },
+      { role: 'user', content: `${SUMMARY_PREFIX} — 先前 ${toSummarize.length} 則對話重點]\n${summary}${carryoverText}` },
+      { role: 'assistant', content: SUMMARY_ACK },
       ...keepTail,
       ..._rebase,
     ];
-    this._agentMessagesBySession[this._callbacks.getActiveSessionId()] = this._agentMessages;
+    this._agentMessagesBySession[this._sessionKey()] = this._agentMessages;
     const newTokens = this._services.estimateTokens(this._agentMessages.map(m => messageTokenText(m)).join(''));
     postCompact('done', {
       tokensAfter: newTokens,

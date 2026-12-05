@@ -27,7 +27,8 @@ export interface TeamCallModelDeps {
     messages: TeamManagerChatMessage[],
     onResponseChunk: (chunk: string) => void,
     onThinkChunk?: (chunk: string) => void,
-    onStats?: (tokens: number, tps: number) => void
+    onStats?: (tokens: number, tps: number) => void,
+    signal?: AbortSignal
   ) => Promise<string>;
   ollamaChatCallStream: (
     baseUrl: string,
@@ -36,8 +37,19 @@ export interface TeamCallModelDeps {
     tools: unknown[],
     onThinkChunk?: (chunk: string) => void,
     onTextChunk?: (chunk: string) => void,
-    onStats?: (tokens: number, tps: number) => void
+    onStats?: (tokens: number, tps: number) => void,
+    signal?: AbortSignal
   ) => Promise<TeamManagerChatMessage>;
+  openaiCompatChatCallStream?: (
+    baseUrl: string,
+    model: string,
+    messages: TeamManagerChatMessage[],
+    tools: unknown[],
+    onTextChunk?: (chunk: string) => void,
+    onStats?: (tokens: number, tps: number) => void,
+    onThinkChunk?: (chunk: string) => void,
+    signal?: AbortSignal
+  ) => Promise<{ content?: string | null }>;
   trackUsage: (model: string, tokens: number) => void;
   executeTool: (name: string, args: Record<string, unknown>) => Promise<string>;
 }
@@ -80,8 +92,26 @@ export async function teamCallModel(
       }
       return full;
     } finally { clearInterval(cancelTimer); cts.dispose(); }
+  } else if (model.startsWith('openai::') && deps.openaiCompatChatCallStream) {
+    // OpenAI 相容端點：先前只分 copilot / 其餘，openai:: 模型會被送到 Ollama /api/chat 而失敗（選單卻會列出這些模型）
+    const { url, model: oaModel } = deps.decodeOllamaModel(model, deps.urls);
+    const oaMessages: TeamManagerChatMessage[] = [
+      { role: 'system', content: persona },
+      ...hist.map(h => ({ role: h.role as 'user' | 'assistant', content: h.content })),
+      { role: 'user', content: userMsg }
+    ];
+    const oaCtl = new AbortController();
+    const oaWatch = setInterval(() => { if (deps.isCancelled()) { oaCtl.abort(); } }, 200);
+    try {
+      const res = await deps.openaiCompatChatCallStream(url, oaModel.replace(/^openai::/, ''), oaMessages, [], onChunk, undefined, onThink, oaCtl.signal);
+      return res.content ?? '';
+    } finally { clearInterval(oaWatch); }
   } else {
     const { url, model: mName } = deps.decodeOllamaModel(model, deps.urls);
+    // 讓 Stop 能真的中止進行中的 Ollama 串流
+    const ctl = new AbortController();
+    const cancelWatch = setInterval(() => { if (deps.isCancelled()) { ctl.abort(); } }, 200);
+    try {
     if (tools.length === 0) {
       let thinkBuf = '';
       let thinkTimer: ReturnType<typeof setTimeout> | null = null;
@@ -93,7 +123,7 @@ export async function teamCallModel(
       ];
       const text = await deps.ollamaChatStream(url, mName, messages, onChunk,
         (tc) => { thinkBuf += tc; if (!thinkTimer) { thinkTimer = setTimeout(flushThink, 80); } },
-        (tokens) => { deps.trackUsage(mName, tokens); });
+        (tokens) => { deps.trackUsage(mName, tokens); }, ctl.signal);
       if (thinkTimer) { clearTimeout(thinkTimer); } flushThink();
       return text;
     } else {
@@ -107,7 +137,7 @@ export async function teamCallModel(
         const assistantMsg = await deps.ollamaChatCallStream(url, mName, messages, tools,
           (tc) => { if (onThink && !deps.isCancelled()) onThink(tc); },
           (tc) => { if (!deps.isCancelled()) { onChunk(tc); finalText += tc; } },
-          (tokens) => { deps.trackUsage(mName, tokens); });
+          (tokens) => { deps.trackUsage(mName, tokens); }, ctl.signal);
         messages.push(assistantMsg as TeamManagerChatMessage);
         if (!assistantMsg.tool_calls || assistantMsg.tool_calls.length === 0) { break; }
         for (const tc of assistantMsg.tool_calls) {
@@ -123,5 +153,6 @@ export async function teamCallModel(
       }
       return finalText;
     }
+    } finally { clearInterval(cancelWatch); }
   }
 }

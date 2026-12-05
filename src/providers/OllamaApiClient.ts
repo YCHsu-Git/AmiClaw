@@ -38,6 +38,37 @@ export function getOllamaThinkParam(model: string): { think?: boolean | string }
   return { think: true };
 }
 
+// ── num_ctx（Ollama context window）─────────────────────────────────────────────
+// Ollama 預設只用伺服器端的小視窗（常為 2K–8K）並「靜默截斷」超長 prompt。
+// 若不在每次請求帶 options.num_ctx，agent 的 system prompt / 歷史會在被壓縮之前就被伺服器吃掉，表現為「失憶」。
+// 每次請求都用同一個值，也可避免 Ollama 因 num_ctx 不同而反覆重新載入模型。
+
+/** 使用者設定的 num_ctx；0（或未設定且 < 2048）代表不覆寫、沿用伺服器預設 */
+export function getConfiguredNumCtx(): number {
+  const v = Number(vscode.workspace.getConfiguration('amiAiClaw').get<number>('numCtx', 32768));
+  return Number.isFinite(v) && v >= 2048 ? Math.floor(v) : 0;
+}
+
+/** 供 /api/chat、/api/generate 請求展開的 options 片段 */
+export function getOllamaOptions(): { options?: { num_ctx: number } } {
+  const n = getConfiguredNumCtx();
+  return n > 0 ? { options: { num_ctx: n } } : {};
+}
+
+// ── Abort helper ──────────────────────────────────────────────────────────────
+
+/**
+ * 把 AbortSignal 接到 HTTP request：使用者按 Stop 時立即中斷串流（連 Ollama 端的生成也會停止），
+ * 而不是等當前這一輪生成完才生效（且那一輪的 tool call 還會被執行）。
+ */
+export function attachAbort(req: http.ClientRequest, signal?: AbortSignal): void {
+  if (!signal) { return; }
+  const abort = () => req.destroy(new Error('已取消'));
+  if (signal.aborted) { abort(); return; }
+  signal.addEventListener('abort', abort, { once: true });
+  req.on('close', () => signal.removeEventListener('abort', abort));
+}
+
 // ── Connection error helper ───────────────────────────────────────────────────
 
 export function ollamaConnectError(hostname: string, e: NodeJS.ErrnoException): Error {
@@ -50,7 +81,20 @@ export function ollamaConnectError(hostname: string, e: NodeJS.ErrnoException): 
 
 // ── Context length query ──────────────────────────────────────────────────────
 
-export function ollamaGetContextLength(baseUrl: string, model: string): Promise<number> {
+/**
+ * 回傳「實際可用」的 context 長度，供壓縮門檻 / UI 百分比使用：
+ * Ollama 模型 = min(模型上限, 設定的 num_ctx)；openai:: / copilot:: 不受 num_ctx 影響，回傳原始值。
+ */
+export async function ollamaGetContextLength(baseUrl: string, model: string): Promise<number> {
+  const raw = await ollamaGetModelContextLength(baseUrl, model);
+  if (model.startsWith('openai::') || model.startsWith('copilot::')) { return raw; }
+  const n = getConfiguredNumCtx();
+  if (n <= 0) { return raw; }
+  return raw > 0 ? Math.min(raw, n) : n;
+}
+
+/** 模型本身宣告的 context 上限（不套用 num_ctx） */
+export function ollamaGetModelContextLength(baseUrl: string, model: string): Promise<number> {
   const cacheKey = `${baseUrl}||${model}`;
   const cache = getModelCtxCache();
   const cached = cache.get(cacheKey);
@@ -158,7 +202,7 @@ export function ollamaGetContextLength(baseUrl: string, model: string): Promise<
 export function ollamaWarmupModel(baseUrl: string, model: string): void {
   try {
     const url = new URL('/api/generate', baseUrl);
-    const body = JSON.stringify({ model, prompt: '', keep_alive: 600 });
+    const body = JSON.stringify({ model, prompt: '', keep_alive: 600, ...getOllamaOptions() });
     const protocol = url.protocol === 'https:' ? https : http;
     const req = protocol.request({
       hostname: url.hostname,
@@ -247,11 +291,11 @@ export function ollamaListRunningModels(baseUrl: string): Promise<string[]> {
 
 // ── Chat (non-streaming) ──────────────────────────────────────────────────────
 
-export function ollamaChatCall(baseUrl: string, model: string, messages: ChatMessage[], tools: unknown[]): Promise<ChatMessage> {
+export function ollamaChatCall(baseUrl: string, model: string, messages: ChatMessage[], tools: unknown[], signal?: AbortSignal): Promise<ChatMessage> {
   return new Promise((resolve, reject) => {
     try {
       const url = new URL('/api/chat', baseUrl);
-      const body = JSON.stringify({ model, messages, tools, stream: false, ...getOllamaThinkParam(model) });
+      const body = JSON.stringify({ model, messages, tools, stream: false, ...getOllamaThinkParam(model), ...getOllamaOptions() });
       const protocol = url.protocol === 'https:' ? https : http;
       const req = protocol.request({
         hostname: url.hostname,
@@ -261,6 +305,8 @@ export function ollamaChatCall(baseUrl: string, model: string, messages: ChatMes
       }, (res) => {
         let data = '';
         res.on('data', (chunk: Buffer) => { data += chunk; });
+        res.on('error', (e: Error) => reject(new Error('Ollama 連線中斷：' + e.message)));
+        res.on('close', () => { if (!res.complete) reject(new Error('Ollama 連線中斷（回應未完成）')); });
         res.on('end', () => {
           if (res.statusCode !== 200) { reject(new Error(`Ollama /api/chat 回傳 HTTP ${res.statusCode}: ${data.substring(0, 200)}`)); return; }
           try {
@@ -276,6 +322,7 @@ export function ollamaChatCall(baseUrl: string, model: string, messages: ChatMes
       });
       req.on('error', (e: NodeJS.ErrnoException) => reject(ollamaConnectError(new URL(baseUrl).hostname, e)));
       req.setTimeout(600000, () => { req.destroy(new Error('Agent 呼叫逾時 (600s)')); });
+      attachAbort(req, signal);
       req.write(body); req.end();
     } catch (e) { reject(e); }
   });
@@ -287,12 +334,13 @@ export function ollamaChatCallStream(
   baseUrl: string, model: string, messages: ChatMessage[], tools: unknown[],
   onThinkChunk?: (chunk: string) => void,
   onTextChunk?: (chunk: string) => void,
-  onStats?: (tokens: number, tps: number) => void
+  onStats?: (tokens: number, tps: number) => void,
+  signal?: AbortSignal
 ): Promise<ChatMessage> {
   return new Promise((resolve, reject) => {
     try {
       const url = new URL('/api/chat', baseUrl);
-      const bodyObj: Record<string, unknown> = { model, messages, stream: true, ...(tools.length > 0 ? { tools } : {}), ...getOllamaThinkParam(model) };
+      const bodyObj: Record<string, unknown> = { model, messages, stream: true, ...(tools.length > 0 ? { tools } : {}), ...getOllamaThinkParam(model), ...getOllamaOptions() };
       const body = JSON.stringify(bodyObj);
       const protocol = url.protocol === 'https:' ? https : http;
       let lineBuffer = '';
@@ -361,6 +409,7 @@ export function ollamaChatCallStream(
       });
       req.on('error', (e: NodeJS.ErrnoException) => reject(ollamaConnectError(new URL(baseUrl).hostname, e)));
       req.setTimeout(600000, () => { req.destroy(new Error('Agent 呼叫逾時 (600s)')); });
+      attachAbort(req, signal);
       req.write(body); req.end();
     } catch (e) { reject(e); }
   });
@@ -368,12 +417,12 @@ export function ollamaChatCallStream(
 
 // ── Generate (non-chat) ───────────────────────────────────────────────────────
 
-export function ollamaGenerate(baseUrl: string, model: string, prompt: string): Promise<{ response: string; thinking?: string }> {
+export function ollamaGenerate(baseUrl: string, model: string, prompt: string, signal?: AbortSignal): Promise<{ response: string; thinking?: string }> {
   return new Promise((resolve, reject) => {
     try {
       const url = new URL('/api/generate', baseUrl);
       const params: Record<string, unknown> = { model, prompt, stream: false };
-      Object.assign(params, getOllamaThinkParam(model));
+      Object.assign(params, getOllamaThinkParam(model), getOllamaOptions());
       const body = JSON.stringify(params);
       const protocol = url.protocol === 'https:' ? https : http;
       const req = protocol.request({
@@ -384,6 +433,8 @@ export function ollamaGenerate(baseUrl: string, model: string, prompt: string): 
       }, (res) => {
         let data = '';
         res.on('data', (chunk: Buffer) => { data += chunk; });
+        res.on('error', (e: Error) => reject(new Error('Ollama 連線中斷：' + e.message)));
+        res.on('close', () => { if (!res.complete) reject(new Error('Ollama 連線中斷（回應未完成）')); });
         res.on('end', () => {
           if (res.statusCode !== 200) { reject(new Error(`Ollama returned HTTP ${res.statusCode}: ${data.substring(0, 200)}`)); return; }
           try {
@@ -399,6 +450,8 @@ export function ollamaGenerate(baseUrl: string, model: string, prompt: string): 
         });
       });
       req.on('error', (e) => reject(new Error(`無法連線到 Ollama (${baseUrl})：${(e as Error).message}`)));
+      req.setTimeout(600000, () => { req.destroy(new Error('Ollama 呼叫逾時 (600s 無回應)')); });
+      attachAbort(req, signal);
       req.write(body); req.end();
     } catch (e) { reject(e); }
   });
@@ -418,15 +471,20 @@ export async function ollamaGenerateStreamWithRetry(
   onThinkChunk?: (chunk: string) => void,
   onRetry?: (attempt: number, waitSec: number, err: string) => void,
   maxRetries = 10, retrySec = 60,
-  onStats?: (tokens: number, tps: number) => void
+  onStats?: (tokens: number, tps: number) => void,
+  signal?: AbortSignal
 ): Promise<string> {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try { return await ollamaGenerateStream(baseUrl, model, prompt, onResponseChunk, onThinkChunk, onStats); }
+    try { return await ollamaGenerateStream(baseUrl, model, prompt, onResponseChunk, onThinkChunk, onStats, undefined, signal); }
     catch (e) {
-      if (attempt >= maxRetries || !isRetryableOllamaError(e)) throw e;
+      // 使用者已取消就不要再重試（先前 Stop 要等最多 10×60 秒的重試迴圈跑完才生效）
+      if (signal?.aborted || attempt >= maxRetries || !isRetryableOllamaError(e)) throw e;
       const errMsg = e instanceof Error ? e.message : String(e);
       if (onRetry) onRetry(attempt + 1, retrySec, errMsg);
-      await new Promise(r => setTimeout(r, retrySec * 1000));
+      await new Promise<void>(r => {
+        const t = setTimeout(r, retrySec * 1000);
+        signal?.addEventListener('abort', () => { clearTimeout(t); r(); }, { once: true });
+      });
     }
   }
   throw new Error('retry exhausted');
@@ -437,13 +495,14 @@ export function ollamaGenerateStream(
   onResponseChunk: (chunk: string) => void,
   onThinkChunk?: (chunk: string) => void,
   onStats?: (tokens: number, tps: number) => void,
-  images?: string[]
+  images?: string[],
+  signal?: AbortSignal
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     try {
       const url = new URL('/api/generate', baseUrl);
       const params: Record<string, unknown> = { model, prompt, stream: true };
-      Object.assign(params, getOllamaThinkParam(model));
+      Object.assign(params, getOllamaThinkParam(model), getOllamaOptions());
       if (images && images.length > 0) { params.images = images; }
       const body = JSON.stringify(params);
       const protocol = url.protocol === 'https:' ? https : http;
@@ -503,8 +562,13 @@ export function ollamaGenerateStream(
           }
         });
         res.on('end', () => { if (streamError) { reject(new Error('Ollama 錯誤：' + streamError)); return; } resolve(fullResponse); });
+        // 連線中途被切斷時 'end' 不會觸發：沒有這兩行 promise 永遠不 settle，Team / Debate / consolidate 會一直卡住
+        res.on('error', (e: Error) => reject(new Error('Ollama 連線中斷：' + e.message)));
+        res.on('close', () => { if (!res.complete) reject(new Error('Ollama 連線中斷（回應未完成）')); });
       });
       req.on('error', (e) => reject(new Error(`無法連線到 Ollama (${baseUrl})：${(e as Error).message}`)));
+      req.setTimeout(600000, () => { req.destroy(new Error('Ollama 呼叫逾時 (600s 無回應)')); });
+      attachAbort(req, signal);
       req.write(body); req.end();
     } catch (e) { reject(e); }
   });
@@ -514,13 +578,14 @@ export function ollamaChatStream(
   baseUrl: string, model: string, messages: ChatMessage[],
   onResponseChunk: (chunk: string) => void,
   onThinkChunk?: (chunk: string) => void,
-  onStats?: (tokens: number, tps: number) => void
+  onStats?: (tokens: number, tps: number) => void,
+  signal?: AbortSignal
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     try {
       const url = new URL('/api/chat', baseUrl);
       const params: Record<string, unknown> = { model, messages, stream: true };
-      Object.assign(params, getOllamaThinkParam(model));
+      Object.assign(params, getOllamaThinkParam(model), getOllamaOptions());
       const body = JSON.stringify(params);
       const protocol = url.protocol === 'https:' ? https : http;
       let lineBuffer = '';
@@ -578,8 +643,13 @@ export function ollamaChatStream(
           }
         });
         res.on('end', () => { if (streamError) { reject(new Error('Ollama 錯誤：' + streamError)); return; } resolve(fullResponse); });
+        // 連線中途被切斷時 'end' 不會觸發：沒有這兩行 promise 永遠不 settle，Team / Debate / consolidate 會一直卡住
+        res.on('error', (e: Error) => reject(new Error('Ollama 連線中斷：' + e.message)));
+        res.on('close', () => { if (!res.complete) reject(new Error('Ollama 連線中斷（回應未完成）')); });
       });
       req.on('error', (e) => reject(new Error(`無法連線到 Ollama (${baseUrl})：${(e as Error).message}`)));
+      req.setTimeout(600000, () => { req.destroy(new Error('Ollama 呼叫逾時 (600s 無回應)')); });
+      attachAbort(req, signal);
       req.write(body); req.end();
     } catch (e) { reject(e); }
   });
@@ -660,9 +730,11 @@ export function ollamaCheckConnection(baseUrl: string): Promise<{ ok: boolean; m
           hostname: openAiUrl.hostname,
           port: openAiUrl.port ? parseInt(openAiUrl.port, 10) : (openAiUrl.protocol === 'https:' ? 443 : 80),
           path: openAiUrl.pathname, method: 'GET',
+          // 需要 API key 的 OpenAI 相容伺服器：沒帶 Authorization 會回 401，先前被誤判為「斷線」
+          headers: (() => { const k = vscode.workspace.getConfiguration('amiAiClaw').get<string>('openaiCompatApiKey', ''); return k ? { 'Authorization': 'Bearer ' + k } : {}; })(),
         }, (res2) => {
           res2.resume();
-          if (!settled) { settled = true; resolve({ ok: res2.statusCode === 200, message: res2.statusCode === 200 ? 'OpenAI-compatible OK' : 'HTTP ' + res2.statusCode }); }
+          if (!settled) { settled = true; resolve({ ok: res2.statusCode === 200, message: res2.statusCode === 200 ? 'OpenAI-compatible OK' : (res2.statusCode === 401 || res2.statusCode === 403 ? 'HTTP ' + res2.statusCode + '（需要有效的 API key，請檢查 amiAiClaw.openaiCompatApiKey）' : 'HTTP ' + res2.statusCode) }); }
         });
         req2.on('error', (e: NodeJS.ErrnoException) => { if (!settled) { settled = true; resolve({ ok: false, message: ollamaConnectError(openAiUrl.hostname, e).message }); } });
         req2.setTimeout(8000, () => { if (!settled) { settled = true; req2.destroy(); resolve({ ok: false, message: '連線逾時 (8s)，請確認主機 ' + openAiUrl.hostname + ' 可達' }); } });
@@ -674,10 +746,12 @@ export function ollamaCheckConnection(baseUrl: string): Promise<{ ok: boolean; m
         path: url.pathname, method: 'GET',
       }, (res) => {
         res.resume();
-        if (!settled) { if (res.statusCode === 200) { settled = true; resolve({ ok: true, message: 'OK' }); } else { probeOpenAi(); } }
+        if (!settled) { if (res.statusCode === 200) { settled = true; resolve({ ok: true, message: 'OK' }); } else { probeOnce(); } }
       });
-      req.on('error', () => { if (!settled) { probeOpenAi(); } });
-      req.setTimeout(8000, () => { if (!settled) { req.destroy(); probeOpenAi(); } });
+      let probed = false;
+      const probeOnce = () => { if (probed) return; probed = true; probeOpenAi(); };
+      req.on('error', () => { if (!settled) { probeOnce(); } });
+      req.setTimeout(8000, () => { if (!settled) { req.destroy(); probeOnce(); } });
       req.end();
     } catch (e) { resolve({ ok: false, message: e instanceof Error ? e.message : String(e) }); }
   });

@@ -24,6 +24,48 @@
 - [ ] P0-6 其餘：WhatsApp 白名單預設值 / 空白名單行為、daemon JID、設定 scope、docker 綁定位址（歸入階段 B）
 - 注意：A 的 handler 修正會讓先前被驗證擋掉的工具（`copy_file`、`bg_task_*`、`jira_*`）開始真的執行 → 它們背後的核准 / 注入問題（階段 B）現在變得可達，B 應盡快接續。
 
+**階段 B（2026-12-05 已完成，尚未 commit）**：`tsc` 零錯誤；測試 20 項通過（新增 `src/autopilot/AutoPilotPolicy.test.js` 6 項，已加進 `npm test`）。
+- [x] **命令注入**：`GitProvider` 全面改 `execFile` + argv（`--` 分隔路徑）；`computer_screenshot` 的路徑以 JSON 字面值傳入並驗證 region；`jira_attachment_download` 限制為已設定的 Jira 主機、zip 路徑改由環境變數傳入；`lint_fix`/`run_tests`/`generate_docs`/`refactor_suggest` 拒絕含 shell 特殊字元的參數；`SandboxManager` 的 `tsc` 同樣驗證路徑
+- [x] **補核准**：`vscode_action run_command`（另禁止 `terminal.send*/run*`、`tasks.runTask`）、`computer_screenshot`、`computer_clipboard_read`、`jira_log_time`、`run_python`（改為一律核准並顯示實際程式碼）、`todo_write`/`memory_write`（僅自訂 `path` 時）、`create_dir`（僅工作區外）、`db_query`（改為唯讀白名單：只有 SELECT/EXPLAIN 免核准）；`delete_file` 缺 `path` 不再解析成工作區根目錄
+- [x] **`run_terminal` 不再執行兩次**（移除 `terminal.sendText`，輸出改由 `exec` 擷取；行為變化：不再於 VS Code 終端機顯示該指令）
+- [x] **AutoPilot**：`shadowRuleCheck` 改為預設不信任（`allow`/`ask`/`classify`）——shell/python/網路/外部系統工具交給 classifier；寫入類工具檢查所有目標路徑（`path.relative`，修正 `/ws/proj-evil` 誤判）、看不到路徑就 `ask`；高風險指令 regex 擴充（`rm -r -f`、`rd /s`、`| sh`、`git reset --hard` 等）；`jira_attachment_download` 移出唯讀白名單；classifier transcript 改為保留最新、逸脫 `<`；`ToolPolicies` 新增 `extra.paths` 讓 delete/rename/copy/replace_all/create_dir 把目標路徑傳給規則引擎與 AutoPilot
+- [x] **SandboxManager**：`rollback` 的 timer 不再把新 shadow 設回 idle；commit 後 cleanup 只清當次目錄；`mapToShadow`/commit 擋工作區外與 `..`；`batch_replace` 在影子模式明確拒絕；copy-on-write 以工作區為基準解析；`ToolExecutor` 捕捉 `remapArgs` 例外
+- [x] **WhatsApp**：`waAgentAllowedSenders` 預設改 `[]` 且**空名單 = 只接受本人**（`fromMe` 或自己的號碼），不再是全部放行；daemon 的 `notifyOwner` 收件人只在 note-to-self 時更新；程式碼與設定中的真實號碼已換成範例
+- [x] `docker-compose.yml`：ollama 埠改綁 `127.0.0.1`
+- [x] M5「repo 設定可開啟自動核准」：經查 `package.json` 沒有宣告 `capabilities.untrustedWorkspaces`，VS Code 預設在 Restricted Mode 停用本擴充，故**不需**改 scope（若日後宣告 `limited`，須同時列出 `restrictedConfigurations`）
+- 行為變化需留意：AutoPilot 開啟時，shell/python 指令每次會多一次 classifier 呼叫（且 classifier 不可用時退回人工確認）；`run_python` 預設每次需核准；WhatsApp 預設只接受本人。
+- B 尚未處理（留待後續）：`ToolPolicies` 的單一 `_pendingPermission` 槽（併發請求覆蓋）、WA 模式除 delete 外全自動放行含 shell（`ToolPolicies.ts:210`）、`run_command` 逾時後重跑同一指令（`ProcessProvider`）、Compare guard 的 `..` 繞過、`fetch_url` SSRF 防護、`HIGH_RISK_CMD` 仍只是 regex（可繞過，classifier 為第二層）、設定 scope、`todo_write`/`memory_write` 預設路徑在影子模式下未被攔截。
+
+**階段 C（2026-12-05 已完成，尚未 commit）**：`tsc` 零錯誤；測試 29 項通過（新增 `src/chat/Amnesia.test.js` 9 項，已加進 `npm test`）。
+- [x] **P1-2 `num_ctx`**：新增設定 `amiAiClaw.numCtx`（預設 **32768**，0 = 不覆寫）；`OllamaApiClient` 所有 chat/generate/warmup 請求帶 `options.num_ctx`；`ollamaGetContextLength` 改回傳 `min(模型上限, numCtx)`（openai::/copilot:: 不受影響），壓縮門檻與 UI 百分比因此跟著正確；`handleAgent` 每次重新取得 context 長度（先前只取一次，換模型 / 改設定不會更新）。實測固定開銷：核心工具定義 ≈6.7K token + Agent system prompt ≈4.8K → 16K 視窗幾乎沒有對話空間，所以預設不能低於 32K
+- [x] **P1-9 token 估算**：ASCII 0.34、CJK 1.5、其餘 0.6（舊版 0.25 / 1，低估 30–100%）
+- [x] **P1-3 壓縮**：Agent 與 Ask 兩邊都改為 (1) 既有摘要完整併入新摘要（不再被丟棄 / 逐次縮水）；(2) 摘要輸入由新到舊挑選、依 context 調整預算，user 訊息上限 2000 字（舊版 600/800 字且保留最舊）；(3) `dropFallback` 保護首則任務 / 摘要錨點 + ack；(4) Ask 模式補上 Copilot 摘要分支、fallback 保留錨點
+- [x] **P1-6 microcompact**：改為依訊息位置清除，Ollama（無 tool call id）不再連最新 5 筆一起清掉
+- [x] **P1-4 持久化**：先過濾再截斷、永遠保留 system；還原後若缺 system 會在最前面重建（`handleAgent`）；`dispose()` 立即 flush 對話與 Agent 訊息；載入時 `wrapAllHistories()`；刪除 / 清空 / fork / import / 編輯訊息都會標記 dirty 並排程持久化
+- [x] **P1-1 Agent 記憶（Coordinator 路徑）**：保留 Coordinator+Worker 架構，不改走 `handleAgent`；Coordinator 現在會帶入最近 12 則共用歷史 + 長期記憶 + project rules，結論寫回共用 chatHistory（Ask / Agent 互通）；Worker prompt 補上工作區路徑與長期記憶
+- [x] **R2-A session 隔離**：`handleAgent` 開始時鎖定 session（`_runSessionId` / `_runChatHistory`），執行中切換分頁不再把訊息寫進別的 session；Coordinator 同樣鎖定；督促訊息改用本輪任務文字，不再逐層巢狀；`editMessage` 找不到對應訊息時不再清空整段歷史
+- [x] **P1-5 Team / Compare**：`handleTeamSend` 進入前保存、結束後還原該 session 的 Agent 訊息（內部仍可任意重置以取得乾淨 context）
+- [x] **P1-7 長期記憶**：中文查詢改用 Unicode 分詞（CJK bigram）；`sanitizeSlug` 支援中文（空字串時以雜湊命名，不再靜默丟棄）；索引超過上限改丟最舊；來源文字取最新 20000 字；索引連結比對支援中文檔名；`findRelevantMemories` 排除 MEMORY.md / session-notes / RULES.md，且無內容命中者不再因「近期修改」被注入；Agent 模式每輪帶入相關記憶本體（最多 3 筆）；consolidate 補回被 LLM 濃縮掉的索引連結、輸入取最近 80 則（user 1500 字）
+- [x] **P1-8 Session 筆記**：依 session 分檔（`session-notes-<id>.md`，default 沿用舊檔名）；根目錄固定為第一個 workspace folder（記憶 / 任務紀錄 / 筆記不再隨聚焦檔案漂移）；LLM 背景摘要改為筆記內的獨立區段，與結構化更新互不覆蓋；Errors 去重並限 15 筆、排除「_（無）_」佔位；背景 LLM 更新改為「距上次又累積 3 次工具呼叫」才觸發，並用排程當下鎖定的 session；清空 / 刪除 session 時一併清筆記；寫入失敗會留 log
+- 行為變化需留意：(1) Ollama 請求現在會帶 `num_ctx=32768`，VRAM 不足的機器請調低 `amiAiClaw.numCtx`（改值後 Ollama 會重新載入一次模型）；(2) 舊版持久化的 Agent 歷史缺 system prompt，還原後第一輪會自動補上；(3) 記憶 / 筆記目錄在 multi-root workspace 固定為第一個資料夾。
+- C 尚未處理：排隊中的任務沒有記錄原 session（出隊時用當下 active session）；Team 長時間執行時回呼仍於呼叫當下才讀 active session；`/compact` 仍只留最後 10 則（P1-10）；`_carryover` 與工具計數器仍是全域單例；壓縮門檻仍是 45%（與固定開銷的比例未動態調整，<32K 視窗仍會頻繁壓縮）；webview 的 `_userMsgCount` 與串流事件不帶 sessionId（R2-A）；think 計時器洩漏（D）；Compare/Team 的各處 `_agentMessages = []` 仍在，只是外層還原。
+
+**階段 D（2026-12-06 已完成，尚未 commit）**：`tsc` 零錯誤；測試 36 項通過（新增 `src/Reliability.test.js` 7 項：用真實本機 HTTP 伺服器驗證串流中斷 / Stop / tool_calls 累加 / NDJSON 多位元組 / 權限佇列 / run-id 驗證，已加進 `npm test`）。
+- [x] **串流不再卡死**：`OllamaApiClient` 的 `ollamaChatStream` / `ollamaGenerateStream` / `ollamaGenerate` / `ollamaChatCall` 補上 `res error / close` 與 600s 閒置 timeout（連線中途斷掉先前 promise 永遠不 settle，Team / Debate / consolidate 會停在執行中）；`OpenAICompatClient` 補 `res close`、串流中途 `{error}` 資料行（先前被當空內容「成功」）、結尾殘留 tag 緩衝 flush、損壞的 tool args 不再靜默變 `{}`
+- [x] **Stop 真的中止模型呼叫**：新增 `attachAbort(req, signal)`；Ollama chat/generate 串流、OpenAI 相容串流、Copilot（`copilotChatCallWithCts` 的 CancellationTokenSource 先前從不 cancel）全部接上 `AbortSignal`；Agent 主迴圈 / Coordinator / Worker（Worker 逾時現在也會中止底層請求）/ Team / Debate 都傳入；Stop 後不再執行該輪剩餘的 tool call（回覆「已取消」tool 訊息維持配對）；100 秒重試等待改為可被 Stop 喚醒（`_sleepCancelable`）；Team 的 10×60s 重試迴圈尊重 Stop
+- [x] **Stop 鈕接線**：host 的 `agentStop` 一併呼叫 Team / Debate / 自主模式的 cancel（`debateStop` 原本沒有任何地方會送；自主模式只中斷當前 tick）；`cancelAuto()` 會中止進行中的 tick；`startAuto` 補 `.catch`
+- [x] **`_agentRunning` 卡 true**：`handleAgent` / `handleCoordinator` 加外層保護，前置階段（preflight / ensureModelReady / 讀筆記…）拋例外時還原狀態並處理佇列
+- [x] **Agent 迴圈**：思考計時器在 catch 一律清除；tool call 參數 JSON 損壞時回覆錯誤 tool 訊息而非整輪崩潰（主迴圈 / Worker / Coordinator / Ask 都處理）；督促用 user 訊息改為所有 tool 結果之後才加入（OpenAI / Copilot 會拒絕 assistant→tool→user→tool 順序），Worker 同；未完成 todo 的強制續跑上限 6 次；ShadowSupervisor 剝 `<think>` 後擷取 `{...}` 再解析；`_checkProactiveDone` 排除否定句（「尚未完成」）；Ask 模式最後一輪不給工具並要求直接作答（先前 6 輪全是 tool call 會回傳空字串）
+- [x] **Provider / Team / Debate**：Debate、Team 補 `openai::` 路由（先前打到 Ollama /api/chat 失敗）；Debate 連續失敗 4 次自動停止、`\bgo\b` 邊界；Team clone 模式的階段輸出擷取修正（先前永遠是空字串，後續角色拿不到上一階段結果）；`probeOpenAi` 帶 API key 且不重複呼叫
+- [x] **WhatsApp**：面板 dispose 時關閉 daemon socket；`_ensureIpc` 併發去重；daemon 對暫時性斷線（408 / 503 / 428 / 網路）指數退避自動重連（最多 6 次；loggedOut / 405 / 500 不重連）；`NdjsonReader` 用 `StringDecoder`；`notifyOwner` / `send` 的文字登記為已送出，避免 note-to-self 回送被當成新指令無限觸發
+- [x] **ToDoManager（AmiClawToClaudeToDo.md）接上 Agent**：新增 `setTaskRunner`，`extension.ts` 注入 `OllamaChatPanel.runTodoTask`（Agent 忙碌時先等待）；狀態監聽改為清單（`AmiClawTodoLog.md` 寫入不再在第一個任務後失效）；內容去重；`saveQueue` 先 `mkdir`；已註冊 dispose
+- [x] **Workflow**：`runId` 驗證（`^[A-Za-z0-9_-]{1,80}$`，擋路徑穿越）；`step_index` 超出範圍拋錯；失敗步驟不推進 `currentStep`；完成判斷改為 `isRunFinished`（所有步驟都有結果且無失敗）；失敗步驟重試成功後 run 回到 running
+- [x] **webview**：新增內嵌對話框 `uiConfirm / uiPrompt / uiChoose`，取代沙箱中不可用的 `window.confirm / prompt`（刪除聊天、重新命名、標籤、匯出格式、編輯記憶條目先前全部無聲失效）；`error` 訊息會清除等待佔位符與呼吸燈
+- [x] **設定**：`autoApproveWrite` / `autoPilot` / `contextDepth` / `shadowKeywords` 改用 `safeUpdateSetting`（無開啟資料夾時不再丟例外）；新增 `amiAiClaw.unloadOtherModels`（預設 true，維持原行為）；`ensureModelReady` 家族比較改為冒號前完整名稱（`llama3` 不再誤判 `llama3.2`）
+- [x] **B 階段遺留一併處理**：`ToolPolicies` 核准請求串接（一次一個對話框，先前併發會讓第一個 promise 永遠不 resolve）；Compare guard 正規化 `..`、路徑邊界、擴充鍵並檢查 shell 指令；`run_command` 逾時後**不再把同一指令重跑**（改為回報已終止並建議 `run_in_background`；`ToolRegistry` 說明同步更新）
+- 行為變化需留意：(1) `run_command` 逾時（30 秒）不再自動背景化，長指令請用 `run_in_background`；(2) Stop 現在會立即中止底層請求（Ollama 端的生成也會停）；(3) ToDo 檔案任務現在真的會交給 Agent 執行，且需要聊天面板已開啟。
+- D 尚未處理：Team 的 Copilot orchestrator 缺依賴任務被靜默丟棄；Team 長時間執行時回呼仍於呼叫當下才讀 active session；排隊任務未記錄原 session；`workflow_run` 回傳的 prompt 要求 Worker 使用 Worker 沒有的 `spawn_worker` / `coordinator_done`（設計層面不一致）；webview 還原後按鈕監聽器遺失（innerHTML 快照）、`_userMsgCount` 重算、串流事件不帶 sessionId；`setInterval` 類洩漏中 `HeartbeatService` / `OutputChannel`；Ask 模式的 Stop 仍只靠旗標（未接 AbortSignal）。
+
 ---
 
 ## 總覽：為什麼 claw 會失憶（根因摘要）

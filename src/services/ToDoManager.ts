@@ -57,7 +57,15 @@ export class ToDoManager {
   private _taskTimeouts: Map<string, NodeJS.Timeout> = new Map();
   private _heartbeatCheckInterval?: NodeJS.Timeout;
   private _outputChannel: vscode.OutputChannel;
-  private _onTaskStatusChanged?: (task: ToDoTask) => void;
+  /**
+   * 狀態監聽器清單。先前只有單一 slot：waitForTaskCompletion 每次都會把它覆蓋掉，
+   * extension.ts 註冊的 AmiClawTodoLog.md 寫入回呼在第一個任務開始執行後就永遠失效。
+   */
+  private _statusListeners: Array<(task: ToDoTask) => void> = [];
+  /** 實際執行任務的 Agent 入口（由 extension 注入）。未注入時退回「等待外部 updateTaskProgress」的舊行為。 */
+  private _taskRunner?: (task: ToDoTask) => Promise<{ ok: boolean; response?: string; error?: string }>;
+  /** 每個檔案最近一次處理過的內容：檔案被儲存（包含擴充自己清空檔案）時不會重複建立相同任務 */
+  private _handledPrompts = new Map<string, string>();
   private _isProcessing = false;
 
   constructor(
@@ -132,6 +140,8 @@ export class ToDoManager {
     try {
       this._queue.lastModified = new Date().toISOString();
       const content = JSON.stringify(this._queue, null, 2);
+      // clearWorkspaceData 會刪掉整個 .amiclaw/ 目錄：沒有 mkdir 的話之後每次寫入都靜默 ENOENT，直到重新載入
+      fs.mkdirSync(path.dirname(this._queueFilePath), { recursive: true });
       fs.writeFileSync(this._queueFilePath, content, 'utf-8');
     } catch (e) {
       this.log('保存隊列失敗：' + (e instanceof Error ? e.message : String(e)));
@@ -195,6 +205,14 @@ export class ToDoManager {
           this.log('檔案為空，跳過');
           return;
         }
+
+        // 去重：同一檔案內容與上次相同、或已有相同內容的任務在排隊 / 執行中，就不再建立
+        if (this._handledPrompts.get(uri.fsPath) === prompt
+            || this._queue.tasks.some(t => t.prompt === prompt && (t.status === ToDoTaskStatus.PENDING || t.status === ToDoTaskStatus.RUNNING))) {
+          this.log('內容與先前任務相同，跳過');
+          return;
+        }
+        this._handledPrompts.set(uri.fsPath, prompt);
 
         // 建立新任務
         const taskId = `todo-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
@@ -267,8 +285,16 @@ export class ToDoManager {
         setTimeout(() => reject(new Error('任務執行超時')), task.timeoutMs)
       );
 
-      // 等待任務完成或超時
-      await Promise.race([this.waitForTaskCompletion(task), timeout]);
+      if (this._taskRunner) {
+        // 實際把 prompt 交給 Agent 執行（先前整個流程沒有任何程式會這麼做，任務只會空等到逾時、重試 3 次後失敗）
+        const runner = this._taskRunner;
+        const res: { ok: boolean; response?: string; error?: string } = await Promise.race([runner(task), timeout.then(() => ({ ok: false, error: '任務執行超時' }))]);
+        if (!res.ok) { throw new Error(res.error || '任務執行失敗'); }
+        await this.updateTaskProgress(task.id, res.response ?? '', true);
+      } else {
+        // 等待任務完成或超時
+        await Promise.race([this.waitForTaskCompletion(task), timeout]);
+      }
 
       // 若執行成功，狀態應已被 updateTaskProgress 設置為 COMPLETED
     } catch (e) {
@@ -309,7 +335,14 @@ export class ToDoManager {
         }
       };
 
-      this._onTaskStatusChanged = listener;
+      // 以獨立 listener 註冊（完成後移除），不再覆蓋其他監聽器
+      const wrapped = (t: ToDoTask) => {
+        listener(t);
+        if (t.id === task.id && (t.status === ToDoTaskStatus.COMPLETED || t.status === ToDoTaskStatus.FAILED)) {
+          this._statusListeners = this._statusListeners.filter(l => l !== wrapped);
+        }
+      };
+      this._statusListeners.push(wrapped);
     });
   }
 
@@ -405,8 +438,8 @@ export class ToDoManager {
    * 狀態變更通知
    */
   private notifyStatusChanged(task: ToDoTask): void {
-    if (this._onTaskStatusChanged) {
-      this._onTaskStatusChanged(task);
+    for (const l of [...this._statusListeners]) {
+      try { l(task); } catch (e) { this.log('狀態監聽器錯誤：' + (e instanceof Error ? e.message : String(e))); }
     }
   }
 
@@ -414,7 +447,12 @@ export class ToDoManager {
    * 註冊狀態變更監聽器
    */
   onTaskStatusChanged(callback: (task: ToDoTask) => void): void {
-    this._onTaskStatusChanged = callback;
+    this._statusListeners.push(callback);
+  }
+
+  /** 注入實際執行任務的 Agent 入口 */
+  setTaskRunner(runner: (task: ToDoTask) => Promise<{ ok: boolean; response?: string; error?: string }>): void {
+    this._taskRunner = runner;
   }
 
   /**

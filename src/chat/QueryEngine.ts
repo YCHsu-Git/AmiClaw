@@ -132,6 +132,9 @@ interface RoutedModel {
   routePinned: boolean;
 }
 
+/** Ask 模式自動摘要錨點後面的 assistant 確認訊息（壓縮 / fallback 用它辨識錨點） */
+const ASK_SUMMARY_ACK = '已了解先前對話的進度與重要資訊，繼續回答。';
+
 export class QueryEngine {
   private _pendingSendCts: vscode.CancellationTokenSource | null = null;
   private _modelContextLength = 0;   // 從 Ollama /api/show 取得的實際 context window（0 = 未知）
@@ -736,6 +739,12 @@ export class QueryEngine {
     this._callbacks.log(`[Ask tools] 開始 model=${model} isAgentMode=${isAgentMode} tools=${tools.length}/${allTools.length} steps=${MAX_STEPS}`);
     for (let step = 0; step < MAX_STEPS; step++) {
       let response: QueryEngineChatMessage;
+      // 最後一輪不再提供工具並要求直接作答：先前 6 輪全是 tool call 時迴圈結束、回傳空字串，使用者什麼都看不到
+      const isLastStep = step === MAX_STEPS - 1;
+      if (isLastStep && step > 0) {
+        messages.push({ role: 'user', content: '已達工具呼叫次數上限：請根據目前已取得的資訊直接給出最終回答，不要再呼叫工具。' });
+      }
+      const stepTools = isLastStep ? [] : tools;
       try {
         if (isCopilotModel(model)) {
           // Copilot 路徑：透過 VS Code Language Model API
@@ -744,7 +753,7 @@ export class QueryEngine {
             throw new Error('copilotChatCallWithCts service not injected');
           }
           this._callbacks.log(`[Ask tools] step=${step} → Copilot model=${copilotId}`);
-          const copilotMsg = await this._services.copilotChatCallWithCts(copilotId, messages, tools);
+          const copilotMsg = await this._services.copilotChatCallWithCts(copilotId, messages, stepTools);
           response = { role: 'assistant', content: copilotMsg?.content ?? '', tool_calls: copilotMsg?.tool_calls };
         } else if (isOpenAIModel(model)) {
           this._callbacks.log(`[Ask tools] step=${step} → OpenAI-compat model=${stripProviderPrefix(model)} url=${baseUrl}`);
@@ -752,14 +761,14 @@ export class QueryEngine {
             baseUrl,
             stripProviderPrefix(model),
             messages,
-            tools,
+            stepTools,
             onTextChunk,
             onStats,
             onThinkChunk
           );
         } else {
           this._callbacks.log(`[Ask tools] step=${step} → Ollama model=${model} url=${baseUrl}`);
-          response = await this._services.ollamaChatCallStream!(baseUrl, model, messages, tools, onThinkChunk, onTextChunk, onStats);
+          response = await this._services.ollamaChatCallStream!(baseUrl, model, messages, stepTools, onThinkChunk, onTextChunk, onStats);
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -806,7 +815,13 @@ export class QueryEngine {
         messages.push({ role: 'assistant', content: response.content ?? null, tool_calls: response.tool_calls });
         for (const tc of response.tool_calls) {
           const fn = tc.function;
-          const args = (typeof fn.arguments === 'string' ? JSON.parse(fn.arguments) : fn.arguments) as Record<string, unknown>;
+          // 參數 JSON 損壞時回報錯誤給模型，而不是整個 Ask 流程拋例外（且留下孤兒 tool_calls）
+          let args: Record<string, unknown> = {};
+          try { args = (typeof fn.arguments === 'string' ? (fn.arguments ? JSON.parse(fn.arguments) : {}) : fn.arguments) as Record<string, unknown>; }
+          catch {
+            messages.push({ role: 'tool', content: '錯誤：工具參數不是合法的 JSON，請重新呼叫並提供正確參數。', tool_call_id: tc.id ?? fn.name });
+            continue;
+          }
           if (!isAgentMode && !READONLY_TOOL_NAMES.has(fn.name)) {
             const denyMsg = `❌ Ask 模式不允許 ${fn.name}（寫入/執行類）。請切換到 🤖 Agent 模式。`;
             this._callbacks.postToWebview({ type: 'agentStep', icon: '🚫', title: denyMsg, fullPath: '' });
@@ -1029,6 +1044,11 @@ export class QueryEngine {
     if (!isOllamaModel(model)) {
       return;
     }
+    // 卸載其他模型會影響「同一台 Ollama 上的其他使用者 / 正在平行執行的 Team、Compare 成員」：
+    // 提供開關（預設維持原行為：卸載），共用伺服器或要平行多模型的人可以關閉
+    if (!vscode.workspace.getConfiguration('amiAiClaw').get<boolean>('unloadOtherModels', true)) {
+      return;
+    }
 
     const toShort = model.split('/').pop();
     const newFamily = model.split(':')[0];
@@ -1043,7 +1063,8 @@ export class QueryEngine {
 
     // 找出所有非目標模型、仍佔用 VRAM 的其他已載入模型；不論它們是透過 Ask/Agent、
     // Team/Compare/Debate 或其他工作階段載入，一律視為需釋放的殘留，避免 VRAM 累積導致 OOM
-    const staleModels = runningInfo.filter(m => m.name !== model && !m.name.startsWith(newFamily) && m.size_vram > 0);
+    // 以「冒號前的完整家族名稱」比較：舊版用 startsWith(newFamily)，llama3 會誤判 llama3.2 為同一家族而不釋放
+    const staleModels = runningInfo.filter(m => m.name !== model && m.name.split(':')[0] !== newFamily && m.size_vram > 0);
     if (staleModels.length === 0) {
       return;
     }
@@ -1105,7 +1126,12 @@ export class QueryEngine {
 
     // 保留最新 4 則，對前面的摘要
     const keepTail = chatHistory.slice(-4);
-    const toSummarize = chatHistory.slice(0, chatHistory.length - 4);
+    const allOld = chatHistory.slice(0, chatHistory.length - 4);
+    // 既有摘要錨點（上次壓縮的結果）：完整帶入並與新對話合併，不可當一般訊息截斷到 800 字（每壓縮一次就縮小一次，最終只剩空殼）
+    const isAnchor = (m: QueryEngineChatMessage) => m.role === 'user' && String(m.content ?? '').startsWith('[自動摘要');
+    const isAck = (m: QueryEngineChatMessage) => m.role === 'assistant' && m.content === ASK_SUMMARY_ACK;
+    const prevSummaryText = allOld.filter(isAnchor).map(m => String(m.content ?? '')).join('\n\n').slice(0, 8000);
+    const toSummarize = allOld.filter(m => !isAnchor(m) && !isAck(m));
     if (toSummarize.length < 2) {
       // Too few old messages to summarize; truncate the longest recent messages to free context
       for (const msg of chatHistory) {
@@ -1122,6 +1148,22 @@ export class QueryEngine {
       title: `對話歷史過長（≈${totalTokens} tokens），自動摘要舊訊息中…`,
       fullPath: '',
     });
+
+    // 摘要輸入：由新到舊挑選直到字元預算用完（預算依 context window 調整），超出時丟棄最舊的；
+    // 舊版逐則砍到 800 字再 .slice(0, 12000) 保留最舊的——最近、最重要的使用者意圖反而被截掉。
+    const askCharBudget = this._modelContextLength > 0
+      ? Math.max(6000, Math.min(20000, Math.floor(this._modelContextLength * 0.5)))
+      : 12000;
+    const askLines: string[] = [];
+    let askUsed = 0;
+    for (let i = toSummarize.length - 1; i >= 0; i--) {
+      const m = toSummarize[i];
+      const line = `[${m.role}]: ${(m.content ?? '').slice(0, m.role === 'user' ? 2000 : 1000)}`;
+      if (askUsed + line.length > askCharBudget && askLines.length > 0) { break; }
+      askLines.unshift(line);
+      askUsed += line.length;
+    }
+    const askTranscript = askLines.join('\n\n');
 
     const summaryMessages: QueryEngineChatMessage[] = [
       {
@@ -1150,7 +1192,7 @@ export class QueryEngine {
 
 以下是要摘要的對話記錄：
 
-` + toSummarize.map(m => `[${m.role}]: ${(m.content ?? '').slice(0, 800)}`).join('\n\n').slice(0, 12000),
+` + (prevSummaryText ? `【先前的摘要】（必須完整保留其中仍然有效的資訊，並與新對話合併成「一份」新摘要）：\n${prevSummaryText}\n\n` : '') + askTranscript,
       },
     ];
 
@@ -1159,11 +1201,18 @@ export class QueryEngine {
       if (isOpenAIModel(model)) {
         const resp = await this._services.openaiCompatChatCallStream(baseUrl, stripProviderPrefix(model), summaryMessages, []);
         summary = formatCompactSummary((resp?.content ?? '').trim());
-      } else if (this._services.ollamaChatCallStream && !isCopilotModel(model)) {
+      } else if (isCopilotModel(model)) {
+        // Copilot 模型沒有 Ollama 端點：先前這裡直接落到 ollamaGenerate('copilot::…') 必定拋錯，
+        // 永遠走「裁剪一半歷史且沒有摘要」的 fallback。
+        if (this._services.copilotChatCallWithCts) {
+          const resp = await this._services.copilotChatCallWithCts(stripProviderPrefix(model), summaryMessages, []);
+          summary = formatCompactSummary((resp?.content ?? '').trim());
+        }
+      } else if (this._services.ollamaChatCallStream) {
         const resp = await this._services.ollamaChatCallStream(baseUrl, model, summaryMessages, []);
         summary = formatCompactSummary((resp?.content ?? '').trim());
       }
-      if (!summary) {
+      if (!summary && !isCopilotModel(model)) {
         const resp = await this._services.ollamaGenerate(baseUrl, model,
           summaryMessages[0].content + '\n\n' + summaryMessages[1].content);
         summary = formatCompactSummary((resp.response ?? '').trim());
@@ -1171,8 +1220,10 @@ export class QueryEngine {
     } catch { /* fall through to trim fallback */ }
 
     if (!summary) {
-      // fallback：直接裁除舊訊息
-      const trimmed = chatHistory.slice(-Math.floor(chatHistory.length / 2));
+      // fallback：直接裁除舊訊息，但保留摘要錨點（與其 ack），避免連唯一的長期脈絡都丟掉
+      const anchorHead = chatHistory.length >= 2 && isAnchor(chatHistory[0]) && isAck(chatHistory[1]) ? chatHistory.slice(0, 2) : [];
+      const rest = chatHistory.slice(anchorHead.length);
+      const trimmed = [...anchorHead, ...rest.slice(-Math.max(4, Math.floor(rest.length / 2)))];
       chatHistory.splice(0, chatHistory.length, ...trimmed);
       this._callbacks.postToWebview({ type: 'agentStep', icon: '⚠️', title: '摘要失敗，改用裁剪模式', fullPath: '' });
       return;
@@ -1180,7 +1231,7 @@ export class QueryEngine {
 
     const compressed: QueryEngineChatMessage[] = [
       { role: 'user', content: `[自動摘要—先前 ${toSummarize.length} 則對話重點]\n${summary}` },
-      { role: 'assistant', content: '已了解先前對話的進度與重要資訊，繼續回答。' },
+      { role: 'assistant', content: ASK_SUMMARY_ACK },
       ...keepTail,
     ];
     chatHistory.splice(0, chatHistory.length, ...compressed);

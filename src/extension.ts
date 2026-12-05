@@ -133,6 +133,15 @@ export function activate(context: vscode.ExtensionContext) {
     }
   });
 
+  // 把任務交給 Agent 執行：先前 ToDoManager 只會「等待外部通知」，而全專案沒有任何程式會通知它，
+  // 每個任務都會空等 5 分鐘 → 重試 3 次 → 失敗。
+  toDoManager.setTaskRunner(async (task) => {
+    const panel = OllamaChatPanel.currentPanel;
+    if (!panel) { return { ok: false, error: 'AmiClaw 聊天面板尚未開啟，無法執行 ToDo 任務' }; }
+    return panel.runTodoTask(task.prompt);
+  });
+  context.subscriptions.push({ dispose: () => toDoManager.dispose() });
+
   // 暴露 ToDoManager 給 ollama-chat.ts
   (OllamaChatPanel as any)._toDoManager = toDoManager;
 

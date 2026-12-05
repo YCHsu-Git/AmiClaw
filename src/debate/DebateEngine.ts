@@ -30,8 +30,20 @@ export interface DebateEngineServices {
     messages: DebateChatMessage[],
     onResponseChunk: (chunk: string) => void,
     onThinkChunk?: (chunk: string) => void,
-    onStats?: (tokens: number, tps: number) => void
+    onStats?: (tokens: number, tps: number) => void,
+    signal?: AbortSignal
   ) => Promise<string>;
+  /** OpenAI 相容端點（openai::…）：先前只分 copilot / 其餘一律當 Ollama，選了 openai:: 模型會打到 /api/chat 而失敗 */
+  openaiCompatChatCallStream?: (
+    baseUrl: string,
+    model: string,
+    messages: DebateChatMessage[],
+    tools: unknown[],
+    onTextChunk?: (chunk: string) => void,
+    onStats?: (tokens: number, tps: number) => void,
+    onThinkChunk?: (chunk: string) => void,
+    signal?: AbortSignal
+  ) => Promise<{ content?: string | null }>;
 }
 
 export class DebateEngine {
@@ -131,6 +143,19 @@ export class DebateEngine {
           }
           return { text: full };
         } finally { clearInterval(cancelInterval); cts.dispose(); }
+      } else if (model.startsWith('openai::') && this._services.openaiCompatChatCallStream) {
+        const { url: oaUrl, model: oaModel } = this._services.decodeOllamaModel(model, urls);
+        const oaMessages: DebateChatMessage[] = [
+          { role: 'system', content: systemPrompt },
+          ...history.map(m => ({ role: m.role as 'user' | 'assistant', content: m.content })),
+        ];
+        if (oaMessages[oaMessages.length - 1].role !== 'user') { oaMessages.push({ role: 'user', content: '請繼續。' }); }
+        const oaCtl = new AbortController();
+        const oaCancel = setInterval(() => { if (this._teamCancel) oaCtl.abort(); }, 200);
+        try {
+          const res = await this._services.openaiCompatChatCallStream(oaUrl, oaModel.replace(/^openai::/, ''), oaMessages, [], onChunk, undefined, onThink, oaCtl.signal);
+          return { text: res.content ?? '' };
+        } finally { clearInterval(oaCancel); }
       } else {
         await this._callbacks.ensureModelReady(...((): [string, string] => { const d = this._services.decodeOllamaModel(model, urls); return [d.url, d.model]; })());
         const { url: ollamaUrl, model: ollamaModel } = this._services.decodeOllamaModel(model, urls);
@@ -143,13 +168,19 @@ export class DebateEngine {
         }
         let statsTokens: number | undefined;
         let statsTps: number | undefined;
-        const text = await this._services.ollamaChatStream(ollamaUrl, ollamaModel, messages, onChunk, onThink,
-          (tokens, tps) => { statsTokens = tokens; statsTps = tps; });
-        return { text, tokens: statsTokens, tps: statsTps };
+        // Stop 時真的中止進行中的串流（先前只是不再顯示 chunk，生成仍在背景跑完）
+        const ctl = new AbortController();
+        const cancelWatch = setInterval(() => { if (this._teamCancel) ctl.abort(); }, 200);
+        try {
+          const text = await this._services.ollamaChatStream(ollamaUrl, ollamaModel, messages, onChunk, onThink,
+            (tokens, tps) => { statsTokens = tokens; statsTps = tps; }, ctl.signal);
+          return { text, tokens: statsTokens, tps: statsTps };
+        } finally { clearInterval(cancelWatch); }
       }
     };
 
-    const isGame = /五子棋|圍棋|象棋|將棋|西洋棋|chess|go\b|tic.tac|gomoku|shogi|遊戲|下棋|黑白棋|othello|reversi|跳棋|checkers|draughts|橋牌/i.test(prompt);
+    // \bgo\b：先前的 `go\b` 沒有左邊界，django / mongo / cargo / ago 都會被當成「圍棋」而進入棋局模式
+    const isGame = /五子棋|圍棋|象棋|將棋|西洋棋|chess|\bgo\b|tic.tac|gomoku|shogi|遊戲|下棋|黑白棋|othello|reversi|跳棋|checkers|draughts|橋牌/i.test(prompt);
     const gameType = /黑白棋|othello|reversi/i.test(prompt) ? 'othello'
       : /跳棋|checkers|draughts/i.test(prompt) ? 'checkers'
       : /橋牌/i.test(prompt) ? 'bridge'
@@ -173,7 +204,13 @@ export class DebateEngine {
       const MAX_GAME_ROUNDS = maxRounds;
       let finalDebateSummary = '';
 
+      // 連續失敗保護：伺服器掛掉時「無限輪」會一直空轉洗 [錯誤] 訊息直到使用者按 Stop
+      let consecutiveErrors = 0;
       for (let round = 0; round < MAX_GAME_ROUNDS && !this._teamCancel; round++) {
+        if (consecutiveErrors >= 4) {
+          this._panel.webview.postMessage({ type: 'debateChunk', speaker: 'A', chunk: '\n[連續多次呼叫失敗，已自動停止。請檢查模型伺服器後重試。]' });
+          break;
+        }
         this._panel.webview.postMessage({ type: 'debateTurnStart', speaker: 'A', round });
         let moveA = '';
         let statsA: { tokens?: number; tps?: number } = {};
@@ -181,8 +218,9 @@ export class DebateEngine {
           const rA = await callModel(this._debateSwap.A ?? modelA, gameSystemA, historyA,
             (c) => { if (!this._teamCancel) this._panel.webview.postMessage({ type: 'debateChunk', speaker: 'A', chunk: c }); },
             (t) => { if (!this._teamCancel) this._panel.webview.postMessage({ type: 'debateThinkChunk', speaker: 'A', chunk: t }); });
-          moveA = rA.text; statsA = { tokens: rA.tokens, tps: rA.tps };
+          moveA = rA.text; statsA = { tokens: rA.tokens, tps: rA.tps }; consecutiveErrors = 0;
         } catch (e) {
+          consecutiveErrors++;
           moveA = '[錯誤: ' + (e instanceof Error ? e.message : String(e)) + ']';
           if (!this._teamCancel) this._panel.webview.postMessage({ type: 'debateChunk', speaker: 'A', chunk: moveA });
         }
@@ -199,8 +237,9 @@ export class DebateEngine {
           const rB = await callModel(this._debateSwap.B ?? modelB, gameSystemB, [{ role: 'user', content: boardState }],
             (c) => { if (!this._teamCancel) this._panel.webview.postMessage({ type: 'debateChunk', speaker: 'B', chunk: c }); },
             (t) => { if (!this._teamCancel) this._panel.webview.postMessage({ type: 'debateThinkChunk', speaker: 'B', chunk: t }); });
-          moveB = rB.text; statsB = { tokens: rB.tokens, tps: rB.tps };
+          moveB = rB.text; statsB = { tokens: rB.tokens, tps: rB.tps }; consecutiveErrors = 0;
         } catch (e) {
+          consecutiveErrors++;
           moveB = '[錯誤: ' + (e instanceof Error ? e.message : String(e)) + ']';
           if (!this._teamCancel) this._panel.webview.postMessage({ type: 'debateChunk', speaker: 'B', chunk: moveB });
         }
@@ -251,7 +290,12 @@ export class DebateEngine {
     const summaryLines: string[] = [];
     const MAX_ROUNDS = maxRounds;
 
+    let consecutiveErrors = 0;
     for (let round = 0; round < MAX_ROUNDS && !this._teamCancel; round++) {
+      if (consecutiveErrors >= 4) {
+        this._panel.webview.postMessage({ type: 'debateChunk', speaker: 'A', chunk: '\n[連續多次呼叫失敗，已自動停止。請檢查模型伺服器後重試。]' });
+        break;
+      }
       if (round === 0) { historyA.push({ role: 'user', content: prompt }); }
 
       this._panel.webview.postMessage({ type: 'debateTurnStart', speaker: 'A', round });
@@ -263,8 +307,9 @@ export class DebateEngine {
           (c) => { if (!this._teamCancel) this._panel.webview.postMessage({ type: 'debateChunk', speaker: 'A', chunk: c }); },
           (t) => { if (!this._teamCancel) this._panel.webview.postMessage({ type: 'debateThinkChunk', speaker: 'A', chunk: t }); }
         );
-        responseA = rA.text; statsDA = { tokens: rA.tokens, tps: rA.tps };
+        responseA = rA.text; statsDA = { tokens: rA.tokens, tps: rA.tps }; consecutiveErrors = 0;
       } catch (e) {
+        consecutiveErrors++;
         responseA = '[錯誤: ' + (e instanceof Error ? e.message : String(e)) + ']';
         if (!this._teamCancel) this._panel.webview.postMessage({ type: 'debateChunk', speaker: 'A', chunk: responseA });
       }
@@ -288,8 +333,9 @@ export class DebateEngine {
           (c) => { if (!this._teamCancel) this._panel.webview.postMessage({ type: 'debateChunk', speaker: 'B', chunk: c }); },
           (t) => { if (!this._teamCancel) this._panel.webview.postMessage({ type: 'debateThinkChunk', speaker: 'B', chunk: t }); }
         );
-        responseB = rB.text; statsDB = { tokens: rB.tokens, tps: rB.tps };
+        responseB = rB.text; statsDB = { tokens: rB.tokens, tps: rB.tps }; consecutiveErrors = 0;
       } catch (e) {
+        consecutiveErrors++;
         responseB = '[錯誤: ' + (e instanceof Error ? e.message : String(e)) + ']';
         if (!this._teamCancel) this._panel.webview.postMessage({ type: 'debateChunk', speaker: 'B', chunk: responseB });
       }

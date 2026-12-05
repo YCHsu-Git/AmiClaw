@@ -833,6 +833,64 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
     <script nonce="${nonce}">
       // ── AmiClaw main script ──────────────────────────────────────────────────
       const vscode = acquireVsCodeApi();
+
+      // ── 內嵌對話框：VS Code webview 的沙箱沒有 allow-modals，window.confirm() 一律回傳 false、window.prompt() 一律回傳 null，
+      //    先前「刪除聊天 / 重新命名 / 標籤 / 匯出格式 / 編輯記憶」按鈕因此全部無聲失效。
+      function uiDialog(message, opts) {
+        opts = opts || {};
+        return new Promise(function(resolve) {
+          var overlay = document.createElement('div');
+          overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.45);z-index:99999;display:flex;align-items:center;justify-content:center;';
+          var box = document.createElement('div');
+          box.style.cssText = 'background:var(--vscode-editorWidget-background,#252526);color:var(--vscode-foreground,#ccc);border:1px solid var(--vscode-editorWidget-border,#454545);border-radius:6px;padding:14px;min-width:260px;max-width:80vw;box-shadow:0 4px 16px rgba(0,0,0,.5);font-size:13px;';
+          var msg = document.createElement('div');
+          msg.textContent = message;
+          msg.style.cssText = 'margin-bottom:10px;white-space:pre-wrap;';
+          box.appendChild(msg);
+          var inp = null;
+          if (opts.input) {
+            inp = document.createElement('input');
+            inp.type = 'text';
+            inp.value = opts.defaultValue || '';
+            inp.style.cssText = 'width:100%;box-sizing:border-box;margin-bottom:10px;padding:4px 6px;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border,#555);';
+            box.appendChild(inp);
+          }
+          var row = document.createElement('div');
+          row.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;';
+          function done(v) {
+            document.removeEventListener('keydown', onKey, true);
+            if (overlay.parentNode) { overlay.parentNode.removeChild(overlay); }
+            resolve(v);
+          }
+          function mkBtn(label, primary, value) {
+            var b = document.createElement('button');
+            b.textContent = label;
+            b.style.cssText = 'padding:4px 12px;cursor:pointer;border:1px solid var(--vscode-button-border,transparent);border-radius:3px;'
+              + (primary ? 'background:var(--vscode-button-background);color:var(--vscode-button-foreground);' : 'background:var(--vscode-button-secondaryBackground,#3a3d41);color:var(--vscode-button-secondaryForeground,#ccc);');
+            b.addEventListener('click', function() { done(typeof value === 'function' ? value() : value); });
+            return b;
+          }
+          var buttons = opts.buttons;
+          if (buttons) {
+            for (var bi = 0; bi < buttons.length; bi++) { row.appendChild(mkBtn(buttons[bi].label, bi === 0, buttons[bi].value)); }
+          } else {
+            row.appendChild(mkBtn(opts.cancelText || '取消', false, opts.input ? null : false));
+            row.appendChild(mkBtn(opts.okText || '確定', true, function() { return opts.input ? inp.value : true; }));
+          }
+          function onKey(ev) {
+            if (ev.key === 'Escape') { ev.preventDefault(); done(opts.input || buttons ? null : false); }
+            else if (ev.key === 'Enter' && opts.input) { ev.preventDefault(); done(inp.value); }
+          }
+          document.addEventListener('keydown', onKey, true);
+          box.appendChild(row);
+          overlay.appendChild(box);
+          document.body.appendChild(overlay);
+          if (inp) { inp.focus(); inp.select(); }
+        });
+      }
+      function uiConfirm(message) { return uiDialog(message, {}); }
+      function uiPrompt(message, defaultValue) { return uiDialog(message, { input: true, defaultValue: defaultValue }); }
+      function uiChoose(message, buttons) { return uiDialog(message, { buttons: buttons }); }
       var cfgSendKey = ${JSON.stringify(sendKey)};
 
       // ── Debug Console ──────
@@ -1062,7 +1120,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
               var _tb2 = _sb.querySelector('.stream-token-badge'); if (!_tb2) { _tb2 = document.createElement('span'); _tb2.className = 'stream-token-badge'; _tb2.style.cssText = 'font-size:10px;opacity:0.5;margin-top:3px;display:block'; _sb.appendChild(_tb2); } _tb2.textContent = '~' + msg.tokens + ' tokens  ' + msg.tps.toFixed(1) + ' t/s';
             }
           }
-          else if (msg.type === 'error')         { clearPendingBubble(); _agentStepNode = null; _streamNode = null; setRunningState(false); appendMessage('assistant', '\u932f\u8aa4\uff1a' + msg.text); }
+          else if (msg.type === 'error')         { clearPendingBubble(); clearStreamThinkingPlaceholder(); setBreathState(false); _agentStepNode = null; _streamNode = null; setRunningState(false); appendMessage('assistant', '\u932f\u8aa4\uff1a' + msg.text); }
           else if (msg.type === 'organizePhotosPicked') { appendMessage('user', msg.label); vscode.postMessage({ type: 'agentSend', prompt: msg.prompt, model: modelSelect ? modelSelect.value : undefined, sessionId: _activeChatSessionId }); setRunningState(true); appendLoadingBubble(); }
           else if (msg.type === 'teamMemberStart') { createTeamMember(msg.id, msg.model, msg.color, msg.task); }
           else if (msg.type === 'teamThinkChunk')  { appendTeamThinkChunk(msg.id, msg.color, msg.chunk); }
@@ -1512,7 +1570,10 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       }
 
       function deleteActiveSession() {
-        if (!window.confirm('確定刪除此聊天？')) return;
+        uiConfirm('確定刪除此聊天？').then(function(ok) { if (ok) { doDeleteActiveSession(); } });
+      }
+
+      function doDeleteActiveSession() {
         var deletedId = _activeChatSessionId;
         console.log('[DEBUG] deleteActiveSession called. confirm passed, deletedId:', deletedId, 'Total sessions:', _chatSessions.length);
 
@@ -1545,20 +1606,22 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       function renameActiveSession() {
         var s = getActiveSession();
         if (!s) return;
-        var title = window.prompt('請輸入聊天標題：', s.title || '');
-        if (title === null) return;
-        var t = title.trim();
-        if (!t) return;
-        s.title = t;
-        s.manualTitle = true;
-        // 標籤機能：詢問是否水設定標籤
-        var tagInput = window.prompt('設定分類標籤（多個用逗號隔開，留空不變）：', (s.tags || []).join(', '));
-        if (tagInput !== null) {
-          var tags = tagInput.split(',').map(function(tg) { return tg.trim(); }).filter(function(tg) { return tg.length > 0; });
-          s.tags = tags;
-        }
-        renderChatSessionSelect();
-        persistSessionState();
+        uiPrompt('請輸入聊天標題：', s.title || '').then(function(title) {
+          if (title === null) return;
+          var t = title.trim();
+          if (!t) return;
+          s.title = t;
+          s.manualTitle = true;
+          // 標籤機能：詢問是否設定標籤
+          return uiPrompt('設定分類標籤（多個用逗號隔開，留空不變）：', (s.tags || []).join(', ')).then(function(tagInput) {
+            if (tagInput !== null) {
+              var tags = tagInput.split(',').map(function(tg) { return tg.trim(); }).filter(function(tg) { return tg.length > 0; });
+              s.tags = tags;
+            }
+            renderChatSessionSelect();
+            persistSessionState();
+          });
+        });
       }
 
       renderChatSessionSelect();
@@ -1589,8 +1652,11 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       var exportChatBtn = document.getElementById('exportChat');
       if (exportChatBtn) exportChatBtn.addEventListener('click', function() {
         var s = getActiveSession();
-        var fmt = window.confirm('\u9078\u64c7\u532f\u51fa\u683c\u5f0f\uff1a\u78ba\u5b9a = JSON\uff0c\u53d6\u6d88 = Markdown') ? 'json' : 'markdown';
-        vscode.postMessage({ type: 'exportChat', sessionId: _activeChatSessionId, title: s ? s.title : '\u5c0d\u8a71', format: fmt });
+        // webview \u6c99\u7bb1\u4e0d\u652f\u63f4 window.confirm\uff08\u6c38\u9060\u56de\u50b3 false \u2192 \u532f\u51fa\u6c38\u9060\u662f Markdown\uff09\uff1a\u6539\u7528\u5167\u5d4c\u7684\u5169\u9846\u6309\u9215\u5c0d\u8a71\u6846
+        uiChoose('\u9078\u64c7\u532f\u51fa\u683c\u5f0f\uff1a', [{ label: 'Markdown', value: 'markdown' }, { label: 'JSON', value: 'json' }]).then(function(fmt) {
+          if (!fmt) return;
+          vscode.postMessage({ type: 'exportChat', sessionId: _activeChatSessionId, title: s ? s.title : '\u5c0d\u8a71', format: fmt });
+        });
       });
       // \u532f\u5165\u5c0d\u8a71
       var importChatBtn = document.getElementById('importChat');
@@ -3864,13 +3930,14 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           if (entry.tag) { (function(t) { tagEl.title = '\u7be9\u9078 #' + t; tagEl.addEventListener('click', function() { _ltmFilterTag = t; renderLtmEntries(); }); })(entry.tag); }
           var textEl = document.createElement('span'); textEl.className = 'ltm-entry-text'; textEl.textContent = entry.text; textEl.title = '\u9ede\u64ca\u7de8\u8f2f';
           (function(idx, e) { textEl.addEventListener('click', function() {
-            var inp = prompt('\u7de8\u8f2f\u689d\u76ee\uff1a', e.text);
-            if (inp !== null && inp.trim() !== '') {
-              var all = parseLtmToEntries(document.getElementById('ltmArea') ? document.getElementById('ltmArea').value : '');
-              all[idx].text = inp.trim();
-              var ar = document.getElementById('ltmArea'); if (ar) ar.value = entriesToLtm(all);
-              renderLtmEntries();
-            }
+            uiPrompt('\u7de8\u8f2f\u689d\u76ee\uff1a', e.text).then(function(inp) {
+              if (inp !== null && inp.trim() !== '') {
+                var all = parseLtmToEntries(document.getElementById('ltmArea') ? document.getElementById('ltmArea').value : '');
+                all[idx].text = inp.trim();
+                var ar = document.getElementById('ltmArea'); if (ar) ar.value = entriesToLtm(all);
+                renderLtmEntries();
+              }
+            });
           }); })(actualIdx, entry);
           var del = document.createElement('button'); del.className = 'ltm-entry-del'; del.textContent = '\u2715'; del.title = '\u522a\u9664';
           (function(idx) { del.addEventListener('click', function() {

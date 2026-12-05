@@ -7,6 +7,7 @@ import * as https from 'https';
 import * as cp from 'child_process';
 import * as vscode from 'vscode';
 import type { ChatMessage } from '../types/chat-types';
+import { attachAbort } from './OllamaApiClient';
 
 // Module-level logger injected by OllamaChatPanel on startup.
 let _log: (msg: string) => void = () => { /* no-op until panel injects logger */ };
@@ -84,7 +85,8 @@ export function openaiCompatChatCallStream(
   baseUrl: string, model: string, messages: ChatMessage[], tools: unknown[],
   onTextChunk?: (chunk: string) => void,
   onStats?: (tokens: number, tps: number, usage?: { input: number; output: number }) => void,
-  onThinkChunk?: (chunk: string) => void
+  onThinkChunk?: (chunk: string) => void,
+  signal?: AbortSignal
 ): Promise<ChatMessage> {
   _log(`[openaiCompat] call url=${baseUrl} model=${model} msgs=${messages.length} tools=${tools.length}`);
   return new Promise((resolve, reject) => {
@@ -204,6 +206,12 @@ export function openaiCompatChatCallStream(
                   usage?: { prompt_tokens?: number; completion_tokens?: number };
                 };
                 if (chunk.choices?.[0]?.finish_reason === 'length') wasTruncated = true;
+                // 串流中途的 {"error": ...} 資料行（沒有 `event: error` 標頭）：先前被當成空 chunk 丟掉，最後以空內容「成功」收場
+                const midErr = (chunk as { error?: unknown }).error;
+                if (midErr) {
+                  _sseError = typeof midErr === 'string' ? midErr : ((midErr as { message?: string }).message ?? JSON.stringify(midErr).slice(0, 300));
+                  continue;
+                }
                 const delta = chunk.choices?.[0]?.delta;
                 if (delta?.reasoning_content) {
                   if (_firstChunk) { _log(`[openaiCompat] first reasoning_content chunk: ${JSON.stringify(delta.reasoning_content.slice(0, 40))}`); _firstChunk = false; }
@@ -241,6 +249,11 @@ export function openaiCompatChatCallStream(
               }
               reject(new Error('OpenAI API 錯誤：' + _sseError)); return;
             }
+            // 串流結束時，仍留在 tag 緩衝區的殘餘文字（例如結尾恰為 `<thi`）要吐出，否則最後幾個字元會遺失
+            if (_tagBuf) {
+              if (_thinkState === 1) { if (onThinkChunk) onThinkChunk(_tagBuf); } else if (onTextChunk) { onTextChunk(_tagBuf); }
+              _tagBuf = '';
+            }
             if (onStats && completionTokens > 0) {
               const elapsed = (Date.now() - startMs) / 1000;
               onStats(promptTokens + completionTokens, elapsed > 0 ? completionTokens / elapsed : 0, { input: promptTokens, output: completionTokens });
@@ -248,7 +261,8 @@ export function openaiCompatChatCallStream(
             if (toolCallBuilders.size > 0) {
               const tool_calls = Array.from(toolCallBuilders.entries()).sort(([a], [b]) => a - b).map(([, b]) => ({
                 id: b.id || b.name,
-                function: { name: b.name, arguments: (() => { try { return JSON.parse(b.args) as Record<string, unknown>; } catch { return {}; } })() },
+                // 參數 JSON 被截斷 / 損壞時保留原始字串，讓呼叫端能回報錯誤；先前一律變成 {}，工具會用空參數被執行
+                function: { name: b.name, arguments: (() => { if (!b.args) { return {} as Record<string, unknown>; } try { return JSON.parse(b.args) as Record<string, unknown>; } catch { return b.args; } })() },
               }));
               resolve({ role: 'assistant', content: accContent || null, tool_calls });
             } else {
@@ -256,9 +270,12 @@ export function openaiCompatChatCallStream(
             }
           });
           res.on('error', (e: Error) => reject(e));
+          // 連線中途被切斷：'end' 不會觸發，promise 會永遠 pending
+          res.on('close', () => { if (!res.complete) reject(new Error('OpenAI-compatible 連線中斷（回應未完成）')); });
         });
         req.on('error', (e: Error) => reject(new Error(`無法連線到 OpenAI-compatible server (${baseUrl})：${e.message}`)));
         req.setTimeout(1200000, () => { req.destroy(new Error('OpenAI-compatible 呼叫逾時 (1200s)')); });
+        attachAbort(req, signal);
         req.write(body); req.end();
       };
       sendRequest(true);
@@ -356,7 +373,7 @@ export async function copilotStreamText(
 }
 
 export async function copilotChatCallWithCts(
-  modelId: string, messages: ChatMessage[], tools: unknown[]
+  modelId: string, messages: ChatMessage[], tools: unknown[], signal?: AbortSignal
 ): Promise<ChatMessage> {
   const lms = await vscode.lm.selectChatModels({ id: modelId });
   const lm = lms[0];
@@ -378,7 +395,9 @@ export async function copilotChatCallWithCts(
       const parts: (vscode.LanguageModelTextPart | vscode.LanguageModelToolCallPart)[] = [];
       if (m.content) { parts.push(new vscode.LanguageModelTextPart(m.content)); }
       for (const tc of m.tool_calls ?? []) {
-        const args = (typeof tc.function.arguments === 'string' ? JSON.parse(tc.function.arguments) : tc.function.arguments) as Record<string, unknown>;
+        // 歷史中的 arguments 若是損壞的 JSON 字串，不能讓整個請求 throw：退回空物件
+        let args: Record<string, unknown> = {};
+        try { args = (typeof tc.function.arguments === 'string' ? JSON.parse(tc.function.arguments) : tc.function.arguments) as Record<string, unknown>; } catch { /* keep {} */ }
         parts.push(new vscode.LanguageModelToolCallPart(tc.id ?? tc.function.name, tc.function.name, args));
       }
       if (parts.length === 0) { parts.push(new vscode.LanguageModelTextPart('')); }
@@ -395,6 +414,9 @@ export async function copilotChatCallWithCts(
   type OllamaTool = { function: { name: string; description: string; parameters: object } };
   const vmTools = (tools as OllamaTool[]).map(t => ({ name: t.function.name, description: t.function.description, inputSchema: t.function.parameters }));
   const cts = new vscode.CancellationTokenSource();
+  // Stop 按鈕：先前 cts 是區域變數且從未 cancel，Copilot 請求無法中止
+  const onAbort = () => cts.cancel();
+  if (signal) { if (signal.aborted) { cts.cancel(); } else { signal.addEventListener('abort', onAbort, { once: true }); } }
   try {
     const response = await lm.sendRequest(vmMsgs, { tools: vmTools }, cts.token);
     let text = '';
@@ -402,9 +424,11 @@ export async function copilotChatCallWithCts(
     for await (const part of response.stream) {
       if (part instanceof vscode.LanguageModelTextPart) { text += part.value; }
       else if (part instanceof vscode.LanguageModelToolCallPart) {
-        toolCalls.push({ id: part.callId, function: { name: part.name, arguments: (typeof part.input === 'object' ? part.input : JSON.parse(String(part.input))) as Record<string, unknown> } });
+        let input: Record<string, unknown> = {};
+        try { input = (typeof part.input === 'object' && part.input !== null ? part.input : JSON.parse(String(part.input))) as Record<string, unknown>; } catch { /* 無法解析的參數以空物件交給工具驗證處理 */ }
+        toolCalls.push({ id: part.callId, function: { name: part.name, arguments: input } });
       }
     }
     return { role: 'assistant', content: text || null, ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}) };
-  } finally { cts.dispose(); }
+  } finally { signal?.removeEventListener('abort', onAbort); cts.dispose(); }
 }

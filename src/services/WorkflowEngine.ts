@@ -132,7 +132,25 @@ export async function createRun(wf: Workflow): Promise<WorkflowRun> {
   return run;
 }
 
+/**
+ * runId 會被拼成檔案路徑（`${runId}.json`），而它來自 LLM 產生的工具參數：
+ * 只接受單純的識別字元，避免 `../../x` 這類路徑穿越，也避免讀到非 run 的 JSON 檔。
+ */
+export function isValidRunId(runId: unknown): runId is string {
+  return typeof runId === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(runId);
+}
+
+/** 所有步驟都已有結果且沒有任何失敗（失敗的步驟重試成功後會被新結果取代） */
+export function isRunFinished(run: WorkflowRun): boolean {
+  for (let i = 0; i < run.totalSteps; i++) {
+    const r = run.stepResults.find(x => x.stepIndex === i);
+    if (!r || r.status === 'failed') { return false; }
+  }
+  return true;
+}
+
 export async function loadRun(runId: string): Promise<WorkflowRun | null> {
+  if (!isValidRunId(runId)) { return null; }
   try {
     const raw = await fs.readFile(path.join(getRunsDir(), `${runId}.json`), 'utf8');
     return JSON.parse(raw) as WorkflowRun;
@@ -157,11 +175,21 @@ export async function listRuns(workflowName?: string): Promise<WorkflowRun[]> {
 export async function saveRunStep(runId: string, result: StepResult): Promise<WorkflowRun | null> {
   const run = await loadRun(runId);
   if (!run) return null;
+  // step_index 來自 LLM：超出範圍（例如 999）先前會讓整個 run 被視為「全部完成」，之後 Resume 還會跳過真正失敗的步驟
+  if (!Number.isInteger(result.stepIndex) || result.stepIndex < 0 || result.stepIndex >= run.totalSteps) {
+    throw new Error(`step_index ${result.stepIndex} 超出範圍（此工作流程共 ${run.totalSteps} 步，索引為 0–${run.totalSteps - 1}）`);
+  }
   // Replace if already present (idempotent), otherwise append
   const idx = run.stepResults.findIndex(r => r.stepIndex === result.stepIndex);
   if (idx >= 0) { run.stepResults[idx] = result; } else { run.stepResults.push(result); }
-  run.currentStep = Math.max(run.currentStep, result.stepIndex + 1);
-  if (result.status === 'failed') { run.status = 'paused'; run.error = result.summary; }
+  if (result.status === 'failed') {
+    // 失敗的步驟不推進 currentStep（Resume 時才會從這一步重新開始），run 標為 paused
+    run.status = 'paused'; run.error = result.summary;
+  } else {
+    run.currentStep = Math.max(run.currentStep, result.stepIndex + 1);
+    // 先前失敗的步驟重試成功後，若已無其他失敗步驟，run 要回到 running（先前會一直停在 paused）
+    if (run.status === 'paused' && !run.stepResults.some(r => r.status === 'failed')) { run.status = 'running'; run.error = undefined; }
+  }
   run.updatedAt = new Date().toISOString();
   await _saveRun(run);
   return run;
@@ -188,6 +216,7 @@ export async function cancelRun(runId: string): Promise<WorkflowRun | null> {
 }
 
 async function _saveRun(run: WorkflowRun): Promise<void> {
+  if (!isValidRunId(run.runId)) { throw new Error('無效的 runId，拒絕寫入'); }
   const dir = getRunsDir();
   await fs.mkdir(dir, { recursive: true });
   await fs.writeFile(path.join(dir, `${run.runId}.json`), JSON.stringify(run, null, 2), 'utf8');

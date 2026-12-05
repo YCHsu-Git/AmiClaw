@@ -14,8 +14,8 @@ import { WhatsAppManager } from './integrations/WhatsAppManager';
 import { HeartbeatService } from './services/HeartbeatService';
 import { ToolExecutor, type ToolPermissionDiff } from './tools/ToolExecutor';
 import { ALL_TOOLS, getToolIcon, formatToolTitle } from './tools/ToolRegistry';
-import { TeamManager } from './team/TeamManager';
-import { DebateEngine } from './debate/DebateEngine';
+import { TeamManager, type TeamManagerServices } from './team/TeamManager';
+import { DebateEngine, type DebateEngineServices } from './debate/DebateEngine';
 import { QueryEngine, QueryEngineServices } from './chat/QueryEngine';
 import * as memdir from './memdir/memdir';
 import { AgentExecutor } from './chat/AgentExecutor';
@@ -253,10 +253,14 @@ export class OllamaChatPanel {
       const copy: Record<string, { role: string; content: string | null }[]> = {};
       for (const [sid, arr] of Object.entries(msgs)) {
         if (!Array.isArray(arr) || arr.length === 0) continue;
-        // 只儲存最近 60 則，且不包含工具呼叫結果（避免儲存過大）
-        copy[sid] = arr.slice(-60)
-          .filter(m => m.role === 'user' || m.role === 'assistant' || m.role === 'system')
+        // 先過濾再截斷：舊版先 slice(-60) 會把 index 0 的 system prompt 切掉，還原後 agent 就失去規則與身分。
+        // 只儲存 user / assistant（有內容者）與 system；不含工具呼叫結果（避免儲存過大）。
+        const persistable = arr
+          .filter(m => (m.role === 'user' || m.role === 'assistant' || m.role === 'system') && (m.content ?? '') !== '')
           .map(m => ({ role: m.role, content: (m.content ?? '').slice(0, 8000) }));
+        const systemFirst = persistable[0]?.role === 'system' ? persistable[0] : undefined;
+        const body = systemFirst ? persistable.slice(1) : persistable;
+        copy[sid] = [...(systemFirst ? [systemFirst] : []), ...body.slice(-60)];
       }
       await this._context.workspaceState.update('amiAiClaw.agentMessages', copy);
     } catch (e) {
@@ -490,8 +494,8 @@ export class OllamaChatPanel {
         clearAgentTodos: () => this._tools.clearAgentTodos(),
         recordAuditEntry: (tool, args, error) => this._tools.recordAuditEntry(tool, args, error),
         expandFileMentions: (p) => this._queryEngine.expandFileMentions(p),
-        getSessionNotes: () => loadSessionNotes(),
-        onSessionNotesUpdate: (notes) => saveSessionNotes(notes),
+        getSessionNotes: (sessionId) => loadSessionNotes(sessionId),
+        onSessionNotesUpdate: (notes, sessionId) => saveSessionNotes(notes, sessionId),
         notifyWaOwner: (text) => this._wa.notifyOwner(text),
       },
       {
@@ -548,6 +552,7 @@ export class OllamaChatPanel {
       ollamaGenerateStream,
       ollamaChatStream,
       ollamaChatCallStream,
+      openaiCompatChatCallStream: openaiCompatChatCallStream as unknown as TeamManagerServices['openaiCompatChatCallStream'],
       copilotStreamText,
       estimateTokens,
       getCopilotMultiplierById,
@@ -563,6 +568,7 @@ export class OllamaChatPanel {
       getOllamaUrls,
       decodeOllamaModel,
       ollamaChatStream,
+      openaiCompatChatCallStream: openaiCompatChatCallStream as unknown as DebateEngineServices['openaiCompatChatCallStream'],
     });
     // 載入持久化的使用量統計
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -587,6 +593,8 @@ export class OllamaChatPanel {
       undefined;
     if (persistedChats) {
       this._chatHistories = persistedChats as Record<string, ChatMessage[]>;
+      // 載入的是純陣列：包成 proxy 並讓 _chatHistory 指向目前 session，否則啟動後第一次 push 不會被持久化
+      this.wrapAllHistories();
     }
     OllamaChatPanel.log('Constructor: start');
     OllamaChatPanel.reportDiagnostic('constructor:start');
@@ -646,7 +654,7 @@ export class OllamaChatPanel {
             this.scheduleWebviewSessionsPersist({ sessions: message.sessions, activeId: message.activeId, seq: message.seq });
             break;
           case 'startAuto':
-            this._agentExecutor.startAuto(message.prompt, message.model);
+            this._agentExecutor.startAuto(message.prompt, message.model).catch((e: unknown) => OllamaChatPanel.log('startAuto failed: ' + (e instanceof Error ? e.message : String(e))));
             break;
           case 'stopAuto':
             this._agentExecutor.cancelAuto();
@@ -704,14 +712,19 @@ export class OllamaChatPanel {
             this._agentExecutor.cancelAgent();
             this._tools.cancelPendingAskUser();
             this._queryEngine.cancelSend();
+            // webview 的 Stop 鈕只送 agentStop：Team / Debate / 自主連續模式也要一併停止
+            // （debateStop 先前沒有任何地方會送；自主模式只被中斷當前 tick，2.5 秒後又開始下一個）
+            this._team.cancel();
+            this._debate.cancel();
+            this._agentExecutor.cancelAuto();
             break;
           case 'autoApproveWrite': {
-            await vscode.workspace.getConfiguration('amiAiClaw').update('agentAutoApproveWrite', !!message.enabled, vscode.ConfigurationTarget.Workspace);
+            await OllamaChatPanel.safeUpdateSetting('agentAutoApproveWrite', !!message.enabled);
             break;
           }
           case 'autoPilot': {
             const enabled = !!message.enabled;
-            await vscode.workspace.getConfiguration('amiAiClaw').update('autoPilotEnabled', enabled, vscode.ConfigurationTarget.Workspace);
+            await OllamaChatPanel.safeUpdateSetting('autoPilotEnabled', enabled);
             setAutoPilotEnabledBySetting(enabled);
             setAutoPilotActive(enabled);
             this._panel.webview.postMessage({ type: 'autoPilotState', enabled: isAutoPilotActive() });
@@ -733,7 +746,7 @@ export class OllamaChatPanel {
           case 'contextDepth': {
             const raw = String(message.depth ?? 'file');
             const depth = (raw === 'outline' || raw === 'full') ? raw : 'file';
-            await vscode.workspace.getConfiguration('amiAiClaw').update('contextDepth', depth, vscode.ConfigurationTarget.Workspace);
+            await OllamaChatPanel.safeUpdateSetting('contextDepth', depth);
             // 切換深度層級會讓既有 digest 失效，立即清掉快取
             invalidateWorkspaceDigestCache();
             this._panel.webview.postMessage({ type: 'contextDepthState', depth });
@@ -741,7 +754,7 @@ export class OllamaChatPanel {
           }
           case 'updateShadowKeywords': {
             const kws = Array.isArray(message.keywords) ? (message.keywords as string[]).map(k => String(k).trim()).filter(k => k.length > 0) : [];
-            await vscode.workspace.getConfiguration('amiAiClaw').update('shadowTriggerKeywords', kws, vscode.ConfigurationTarget.Workspace);
+            await OllamaChatPanel.safeUpdateSetting('shadowTriggerKeywords', kws);
             break;
           }
           case 'openFile': {
@@ -954,6 +967,10 @@ export class OllamaChatPanel {
             const empty = this.createHistoryProxy([], this._activeSessionId);
             this._chatHistory = empty;
             this._chatHistories[this._activeSessionId] = this._chatHistory;
+            // 直接指派不會經過 proxy 的 set trap：必須手動標記並排程持久化，否則重載後被清掉的對話會復活
+            this._chatDirty = true;
+            this.schedulePersistChatHistories();
+            this.scheduleAgentPersist();
             this._panel.webview.postMessage({ type: 'historyCount', count: 0, sessionId: this._activeSessionId });
             break;
           case 'deleteSession': {
@@ -965,7 +982,9 @@ export class OllamaChatPanel {
               if (nextSid) this.switchChatSession(nextSid);
             }
 
+            this._chatDirty = true;
             this.schedulePersistChatHistories();
+            this.scheduleAgentPersist();
             console.log('[DEBUG ollama-chat] deleteSession complete for', delSid, 'Remaining keys:', Object.keys(this._chatHistories).length);
             break;
           }
@@ -1025,6 +1044,8 @@ export class OllamaChatPanel {
               const importId = 'chat-import-' + Date.now();
               const importTitle = (parsed.title ?? '匯入的對話').slice(0, 30);
               this._chatHistories[importId] = this.createHistoryProxy(parsed.messages.map(m => ({ role: m.role as 'user' | 'assistant', content: m.content ?? '' })), importId);
+              this._chatDirty = true;
+              this.schedulePersistChatHistories();
               this._panel.webview.postMessage({ type: 'importDone', sessionId: importId, title: importTitle });
             } catch (e) {
               this._panel.webview.postMessage({ type: 'error', text: '匯入失敗：' + (e instanceof Error ? e.message : String(e)) });
@@ -1089,15 +1110,23 @@ export class OllamaChatPanel {
             // 訊息編輯：截斷歷史到第 userIdx 個 user 訊息之前，再重新送出
             this.switchChatSession(message.sessionId);
             const editUserIdx = message.userIdx as number;
-            let uc2 = 0, histCut = 0;
+            let uc2 = 0, histCut = -1;
             for (let i = 0; i < this._chatHistory.length; i++) {
               if (this._chatHistory[i].role === 'user') {
                 if (uc2 === editUserIdx) { histCut = i; break; }
                 uc2++;
               }
             }
-            this._chatHistory = this._chatHistory.slice(0, histCut);
+            if (histCut < 0) {
+              // 找不到對應的 user 訊息（例如 webview 計數與 host 歷史不同步）：絕不能預設為 0 而清空整段歷史
+              this._panel.webview.postMessage({ type: 'error', text: '無法編輯：找不到對應的訊息（對話歷史與畫面不同步），請重新整理對話後再試。' });
+              break;
+            }
+            // slice() 回傳純陣列，必須重新包成 proxy，之後的 push 才會被偵測並持久化
+            this._chatHistory = this.createHistoryProxy(this._chatHistory.slice(0, histCut), this._activeSessionId);
             this._chatHistories[this._activeSessionId] = this._chatHistory;
+            this._chatDirty = true;
+            this.schedulePersistChatHistories();
             this._agentExecutor.clearSessionMessages(this._activeSessionId);
             await this._queryEngine.handleSend(message.newText as string, message.model as string | undefined, message.sessionId);
             break;
@@ -1119,7 +1148,9 @@ export class OllamaChatPanel {
               }
             }
             const forkId = 'session_' + Date.now();
-            this._chatHistories[forkId] = this._chatHistory.slice(0, histEnd);
+            this._chatHistories[forkId] = this.createHistoryProxy(this._chatHistory.slice(0, histEnd), forkId);
+            this._chatDirty = true;
+            this.schedulePersistChatHistories();
             this._agentExecutor.initSessionMessages(forkId);
             this._panel.webview.postMessage({ type: 'forkSessionDone', sessionId: forkId, forkHtml: message.forkHtml });
             break;
@@ -1481,9 +1512,48 @@ export class OllamaChatPanel {
     }
   }
 
+  /**
+   * 由 ToDoManager 呼叫：把 AmiClawToClaudeToDo.md 的任務真正交給 Agent 執行，並回傳最終文字回應。
+   * Agent 忙碌時先等待（handleAgent 在忙碌時只會把任務排隊並立刻返回，會被誤判為「已完成」）。
+   */
+  public async runTodoTask(prompt: string): Promise<{ ok: boolean; response?: string; error?: string }> {
+    try {
+      const deadline = Date.now() + 10 * 60 * 1000;
+      while (this._agentExecutor.isAgentRunning()) {
+        if (Date.now() > deadline) { return { ok: false, error: 'Agent 長時間忙碌，無法開始執行 ToDo 任務' }; }
+        await new Promise(r => setTimeout(r, 1000));
+      }
+      await this._agentExecutor.handleAgent(prompt, undefined, true, false);
+      const msgs = this._agentExecutor.getAgentMessages();
+      const lastAssistant = [...msgs].reverse().find(m => m.role === 'assistant' && typeof m.content === 'string' && m.content.trim() !== '');
+      return { ok: true, response: (lastAssistant?.content as string | undefined) ?? '（Agent 已完成，無文字回應）' };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
+  /**
+   * 寫入設定：有開啟資料夾時寫 Workspace，否則寫 Global；失敗只警告不丟例外。
+   * 先前這幾個設定固定寫 Workspace target，沒有開啟資料夾時會直接丟例外（thinkLevel 早就處理過，這些漏了）。
+   */
+  private static async safeUpdateSetting(key: string, value: unknown): Promise<void> {
+    const target = vscode.workspace.workspaceFolders?.length ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
+    try {
+      await vscode.workspace.getConfiguration('amiAiClaw').update(key, value, target);
+    } catch (e) {
+      vscode.window.showWarningMessage('無法儲存設定 ' + key + '：' + (e instanceof Error ? e.message : String(e)));
+    }
+  }
+
   public dispose() {
     if (this._disposed) { return; }
     this._disposed = true;
+    try { this._wa.dispose(); } catch { /* ignore */ }
+    // 面板關閉 / 擴充停用時，把尚在 debounce 中的歷史與 Agent 訊息立即寫出，避免最後 0.5～2 秒的內容遺失
+    for (const t of [this._persistTimer, this._agentPersistTimer]) { if (t) { clearTimeout(t); } }
+    this._persistTimer = null; this._agentPersistTimer = null;
+    void this.persistChatHistories();
+    void this.persistAgentMessages();
     if (this._latestWebviewSessions) {
       if (this._webviewSessionsPersistTimer) { clearTimeout(this._webviewSessionsPersistTimer); this._webviewSessionsPersistTimer = null; }
       void this._context.workspaceState.update('amiAiClaw.webviewSessions', this._latestWebviewSessions);
@@ -1572,9 +1642,10 @@ export class OllamaChatPanel {
     const rawModel = cfg.get<string>('model') ?? '';
     const { url: baseUrl, model } = rawModel.startsWith('copilot') ? { url: urls[0], model: rawModel } : decodeOllamaModel(rawModel, urls);
     const currentLtm = this.getLongTermMemory();
-    const historyText = this._chatHistory.map(m => {
+    // 取最近 80 則（舊版取全部但每則只留 500 字：使用者的長需求被截斷，早期內容又佔掉大部分 context）
+    const historyText = this._chatHistory.slice(-80).map(m => {
       const role = m.role === 'user' ? '使用者' : 'AI';
-      return `[${role}]: ${(m.content ?? '').slice(0, 500)}`;
+      return `[${role}]: ${(m.content ?? '').slice(0, m.role === 'user' ? 1500 : 600)}`;
     }).join('\n\n');
     const consolidatePrompt = `你是記憶整理助手。請從以下【短期對話記錄】中，提取值得長期保存的重要資訊（使用者習慣、偏好、結論、技術事實、環境設定等），與【現有長期記憶】合併，去掉重複或過時的內容，以簡潔的條列格式（每行一個重點，用 - 開頭）輸出整合後的長期記憶。不要加任何前言或說明，直接輸出條列內容。
 
@@ -1601,6 +1672,14 @@ ${historyText}
       }
       newLtm = newLtm.trim();
       if (newLtm) {
+        // 索引連結行 `- [title](xxx.md) — hook` 指向主題記憶檔；LLM 重寫長期記憶時常把它們濃縮掉，
+        // 檔案就成為再也不會被索引到的孤兒。逐行補回被丟掉的連結。
+        const finalLtm = newLtm;
+        const missingLinks = currentLtm.split('\n').filter(l => {
+          const m = l.match(/\[[^\]]*\]\(([^)\s]+\.md)\)/);
+          return !!m && !finalLtm.includes(m[1]);
+        });
+        if (missingLinks.length > 0) { newLtm = finalLtm + '\n\n' + missingLinks.map(l => l.trimEnd()).join('\n'); }
         await this.saveLongTermMemory(newLtm);
       }
       // 自動抽取長期記憶：用當前模型（Copilot 或 Ollama）做 LLM-based 抽取，

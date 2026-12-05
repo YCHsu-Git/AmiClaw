@@ -49,7 +49,11 @@ export interface TeamManagerServices {
     prompt: string,
     onResponseChunk: (chunk: string) => void,
     onThinkChunk?: (chunk: string) => void,
-    onRetry?: (attempt: number, waitSec: number, err: string) => void
+    onRetry?: (attempt: number, waitSec: number, err: string) => void,
+    maxRetries?: number,
+    retrySec?: number,
+    onStats?: (tokens: number, tps: number) => void,
+    signal?: AbortSignal
   ) => Promise<string>;
   ollamaGenerateStream: (
     baseUrl: string,
@@ -64,7 +68,8 @@ export interface TeamManagerServices {
     messages: TeamManagerChatMessage[],
     onResponseChunk: (chunk: string) => void,
     onThinkChunk?: (chunk: string) => void,
-    onStats?: (tokens: number, tps: number) => void
+    onStats?: (tokens: number, tps: number) => void,
+    signal?: AbortSignal
   ) => Promise<string>;
   ollamaChatCallStream: (
     baseUrl: string,
@@ -73,8 +78,19 @@ export interface TeamManagerServices {
     tools: unknown[],
     onThinkChunk?: (chunk: string) => void,
     onTextChunk?: (chunk: string) => void,
-    onStats?: (tokens: number, tps: number) => void
+    onStats?: (tokens: number, tps: number) => void,
+    signal?: AbortSignal
   ) => Promise<TeamManagerChatMessage>;
+  openaiCompatChatCallStream?: (
+    baseUrl: string,
+    model: string,
+    messages: TeamManagerChatMessage[],
+    tools: unknown[],
+    onTextChunk?: (chunk: string) => void,
+    onStats?: (tokens: number, tps: number) => void,
+    onThinkChunk?: (chunk: string) => void,
+    signal?: AbortSignal
+  ) => Promise<{ content?: string | null }>;
   copilotStreamText: (
     modelId: string,
     messages: vscode.LanguageModelChatMessage[],
@@ -129,7 +145,25 @@ export class TeamManager {
     return this._callbacks.getAgentMessagesBySession();
   }
 
+  /**
+   * Team / Compare 的每個成員都需要「乾淨的 Agent 對話」（見各處 `_agentMessages = []`），
+   * 但那會把使用者這個 session 原本的 Agent 記憶整個洗掉。這裡在進入前保存、結束後還原：
+   * Team 內部可以任意重置，session 的主對話記憶不受影響（結論另外會寫入共用的 chatHistory）。
+   */
   public async handleTeamSend(prompt: string, selectedModels?: string[], rounds?: string | number, teamExecMode?: string, maxParallel?: number, roles?: string[], judgeModel?: string): Promise<void> {
+    const sid = this._activeSessionId;
+    const saved = this._agentMessagesBySession[sid];
+    try {
+      await this._handleTeamSendInner(prompt, selectedModels, rounds, teamExecMode, maxParallel, roles, judgeModel);
+    } finally {
+      if (saved && saved.length > 0) {
+        this._agentMessagesBySession[sid] = saved;
+        if (this._activeSessionId === sid) { this._agentMessages = saved; }
+      }
+    }
+  }
+
+  private async _handleTeamSendInner(prompt: string, selectedModels?: string[], rounds?: string | number, teamExecMode?: string, maxParallel?: number, roles?: string[], judgeModel?: string): Promise<void> {
     const cfg = vscode.workspace.getConfiguration('amiAiClaw');
     const configuredModel = cfg.get<string>('model') ?? '';
     const primaryOllamaModel = (selectedModels && selectedModels.length > 0)
@@ -329,12 +363,22 @@ export class TeamManager {
       const ollamaCall = (model: string, prompt2: string,
         onResp: (c: string) => void, onThink?: (c: string) => void) => {
         const { url: mUrl, model: mName } = this._services.decodeOllamaModel(model, urls);
+        // 把 Stop（_teamCancel）接到 AbortSignal：先前重試迴圈（最多 10×60s）與進行中的串流都不理會 Stop，
+        // 按下停止後最久要等 10 分鐘才真的結束
+        const ctl = new AbortController();
+        const cancelWatch = setInterval(() => { if (this._teamCancel) ctl.abort(); }, 200);
+        if (mName.startsWith('openai::') && this._services.openaiCompatChatCallStream) {
+          return this._services.openaiCompatChatCallStream(
+            mUrl, mName.slice('openai::'.length), [{ role: 'user', content: prompt2 }], [], onResp, undefined, onThink, ctl.signal,
+          ).then(r => r.content ?? '').finally(() => clearInterval(cancelWatch));
+        }
         return this._services.ollamaGenerateStreamWithRetry(
           mUrl, mName, prompt2, onResp, onThink,
           (attempt, waitSec, err) => {
             postStatus(`\n⚠️ [${mName}] 連線失敗 (${err})，第 ${attempt} 次重試，等待 ${waitSec}s...\n`);
-          }
-        );
+          },
+          undefined, undefined, undefined, ctl.signal,
+        ).finally(() => clearInterval(cancelWatch));
       };
 
       if (effectiveWorkers.length === 1) {
@@ -1142,9 +1186,20 @@ export class TeamManager {
 
       let stageOutput = '';
       try {
+        // 先前這裡直接蓋掉 patchedPost，且只收 teamResponseChunk（agent 從不發這種訊息）：
+        // stageOutput 永遠是空的，後續角色拿到空的「上一階段輸出」，agent 文字也跑到主聊天而不是成員泡泡。
+        // 現在同時做兩件事：把 assistant 串流導向該成員的泡泡，並累積成階段輸出。
         const capturePost = (msg: object & { type?: string }): Thenable<boolean> => {
-          if ((msg as { type?: string }).type === 'teamResponseChunk') {
-            stageOutput += (msg as { chunk?: string }).chunk ?? '';
+          const t = (msg as { type?: string }).type;
+          if (t === 'assistantChunk') {
+            const chunk = (msg as { chunk?: string }).chunk ?? '';
+            stageOutput += chunk;
+            return origPost({ type: 'teamResponseChunk', id, chunk });
+          }
+          if (t === 'assistant') {
+            const text = (msg as { text?: string }).text ?? '';
+            stageOutput += text;
+            return origPost({ type: 'teamResponseChunk', id, chunk: text });
           }
           return origPost(msg);
         };
@@ -1266,8 +1321,11 @@ export class TeamManager {
       urls,
       isCancelled: () => this._teamCancel,
       decodeOllamaModel: (id, u) => this._services.decodeOllamaModel(id, u),
-      ollamaChatStream: (b, m, msgs, onR, onT, onS) => this._services.ollamaChatStream(b, m, msgs, onR, onT, onS),
-      ollamaChatCallStream: (b, m, msgs, t, onT, onTx, onS) => this._services.ollamaChatCallStream(b, m, msgs, t, onT, onTx, onS),
+      ollamaChatStream: (b, m, msgs, onR, onT, onS, sig) => this._services.ollamaChatStream(b, m, msgs, onR, onT, onS, sig),
+      ollamaChatCallStream: (b, m, msgs, t, onT, onTx, onS, sig) => this._services.ollamaChatCallStream(b, m, msgs, t, onT, onTx, onS, sig),
+      openaiCompatChatCallStream: this._services.openaiCompatChatCallStream
+        ? (b, m, msgs, t, onTx, onS, onT, sig) => this._services.openaiCompatChatCallStream!(b, m, msgs, t, onTx, onS, onT, sig)
+        : undefined,
       trackUsage: (m, t) => this._callbacks.trackUsage(m, t),
       executeTool: (n, a) => this._callbacks.executeTool(n, a),
     };
