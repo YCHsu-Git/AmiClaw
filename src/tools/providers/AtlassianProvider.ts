@@ -205,6 +205,10 @@ export class AtlassianProvider implements IToolProvider {
     if (!rawFn) { try { rawFn = decodeURIComponent(path.basename(new URL(attachUrl).pathname)); } catch { rawFn = 'attachment'; } }
     const safeFilename = rawFn.replace(/[/\\:*?"<>|]/g, '_').replace(/^\.+/, '_');
     const auth = await this._resolveAuth(); if (typeof auth === 'string') return auth;
+    // 憑證只能送往已設定的 Jira 主機，避免模型（或被注入的內容）把 token 導向任意網站
+    let sameHost = false;
+    try { sameHost = new URL(attachUrl).hostname.toLowerCase() === new URL(auth.apiBase).hostname.toLowerCase(); } catch { /* invalid url */ }
+    if (!sameHost) return '❌ 拒絕下載：附件 URL 必須與已設定的 Jira 主機相同（避免將 Jira 憑證送往其他網站）';
     const outFile = path.join(os.tmpdir(), safeFilename);
     const dlResult = await new Promise<{ok:boolean;err?:string}>(resolve => {
       try {
@@ -225,8 +229,9 @@ export class AtlassianProvider implements IToolProvider {
     if (path.extname(safeFilename).toLowerCase()==='.zip') {
       const extractDir = outFile + '_extracted';
       try {
-        if (fs.existsSync(extractDir)) execSync(`rmdir /s /q "${extractDir}"`,{shell:'cmd.exe',timeout:10000,windowsHide:true});
-        execSync(`powershell -NoProfile -Command "Expand-Archive -LiteralPath '${outFile}' -DestinationPath '${extractDir}' -Force"`,{timeout:30000,windowsHide:true});
+        if (fs.existsSync(extractDir)) fs.rmSync(extractDir, { recursive: true, force: true });
+        // 路徑經由環境變數傳入，不拼進 PowerShell 指令字串（檔名可能來自其他使用者上傳的附件）
+        execSync('powershell -NoProfile -Command "Expand-Archive -LiteralPath $env:AMI_ZIP_SRC -DestinationPath $env:AMI_ZIP_DST -Force"', { timeout: 30000, windowsHide: true, env: { ...process.env, AMI_ZIP_SRC: outFile, AMI_ZIP_DST: extractDir } });
         const listFiles = (dir:string,base=''):string[] => { const r:string[]=[]; try { for (const n of fs.readdirSync(dir)) { const rel=base?`${base}/${n}`:n; const full=path.join(dir,n); if (fs.statSync(full).isDirectory()) r.push(...listFiles(full,rel)); else r.push(rel); } } catch{} return r; };
         const files = listFiles(extractDir);
         const lines = [`📦 ${safeFilename} 解壓縮完成，共 ${files.length} 個檔案:\n`, ...files.slice(0,80).map(f=>`  ${f}`), files.length>80?`  … (共 ${files.length} 個)`:'' ];
@@ -264,9 +269,11 @@ export class AtlassianProvider implements IToolProvider {
   }
 
   // ── jira_log_time ─────────────────────────────────────────────────────────────
-  private async _jiraLogTime(args: Record<string, unknown>, _ctx: ToolExecutionContext): Promise<string> {
+  private async _jiraLogTime(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<string> {
     const key = (args.issue_key as string||'').trim().toUpperCase(); if (!key) return '請提供 issue_key';
     const timeStr = (args.time_spent as string||'').trim(); if (!timeStr) return '請提供 time_spent，例如 "16h"、"2h 30m"、"1d"';
+    // 寫入外部系統（Jira worklog）：需使用者核准
+    if (!await ctx.requestPermission('run', `Jira 記錄工時: ${key} ${timeStr}${args.comment ? `（${String(args.comment).slice(0, 60)}）` : ''}`, 'jira_log_time')) return '使用者已拒絕記錄 Jira 工時';
     let secs = 0;
     const dm=timeStr.match(/(\d+(?:\.\d+)?)\s*d/i); const hm=timeStr.match(/(\d+(?:\.\d+)?)\s*h/i);
     const mm=timeStr.match(/(\d+(?:\.\d+)?)\s*m(?!s)/i); const sm=timeStr.match(/(\d+(?:\.\d+)?)\s*s(?!\w)/i);

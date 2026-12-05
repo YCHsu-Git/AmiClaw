@@ -20,6 +20,11 @@ export interface ToolPermissionDiff {
   newStr?: string;
 }
 
+/** 沒有 diff 的檔案操作（刪除 / 改名 / 複製 / 建目錄…）也要讓規則引擎與 AutoPilot 看得到目標路徑 */
+export interface ToolPermissionExtra {
+  paths?: string[];
+}
+
 export interface ToolPoliciesCallbacks {
   postToWebview: (msg: object) => void;
   isWaAgentMode: () => boolean;
@@ -105,6 +110,21 @@ export function evaluatePolicyRules(
 export class ToolPolicies {
   private _alwaysAllow = new Set<string>();
   private _pendingPermission: ((allow: boolean) => void) | null = null;
+  /**
+   * 核准請求串接：一次只顯示一個對話框。先前只有單一 _pendingPermission slot，
+   * 併發的第二個請求會覆蓋第一個的 resolve，第一個 promise 永遠不會 resolve（agent 就此卡住）。
+   */
+  private _permissionChain: Promise<unknown> = Promise.resolve();
+
+  private _askUser(category: string, description: string, forceConfirm: boolean, diff?: ToolPermissionDiff): Promise<boolean> {
+    const run = () => new Promise<boolean>((resolve) => {
+      this._pendingPermission = resolve;
+      this._cb.postToWebview({ type: 'permissionRequest', category, description, forceConfirm, diff });
+    });
+    const p = this._permissionChain.then(run, run);
+    this._permissionChain = p.catch(() => undefined);
+    return p;
+  }
 
   public constructor(private readonly _cb: ToolPoliciesCallbacks) {}
 
@@ -133,6 +153,7 @@ export class ToolPolicies {
     description: string,
     toolName = '',
     diff?: ToolPermissionDiff,
+    extra?: ToolPermissionExtra,
   ): Promise<boolean> {
     // ── Effect-based rule DSL（最優先）───────────────────────────────────────
     if (toolName) {
@@ -143,7 +164,7 @@ export class ToolPolicies {
         if (effect) {
           let matchValue = description;
           if (effect === 'write' || effect === 'delete') {
-            matchValue = diff?.filePath ?? '';
+            matchValue = diff?.filePath ?? extra?.paths?.[0] ?? '';
           } else if (effect === 'network') {
             const m = description.match(/https?:\/\/[^\s]+/);
             if (m) matchValue = m[0];
@@ -152,10 +173,7 @@ export class ToolPolicies {
           if (ruleDecision === 'allow') { this._cb.log(`Rule DSL allow: ${toolName} [${effect}] ${matchValue.slice(0,60)}`); return true; }
           if (ruleDecision === 'deny')  { this._cb.log(`Rule DSL deny: ${toolName} [${effect}] ${matchValue.slice(0,60)}`);  return false; }
           // 'ask' 跳過 AutoPilot，直接展示對話框
-          if (ruleDecision === 'ask') return new Promise<boolean>((resolve) => {
-            this._pendingPermission = resolve;
-            this._cb.postToWebview({ type: 'permissionRequest', category, description, forceConfirm: true, diff });
-          });
+          if (ruleDecision === 'ask') return this._askUser(category, description, true, diff);
         }
       }
     }
@@ -173,7 +191,11 @@ export class ToolPolicies {
           if (diff.newStr) apArgs.new_str = diff.newStr;
           if (diff.mode)   apArgs.mode    = diff.mode;
         }
-        if ((toolName === 'run_command' || toolName === 'run_terminal') && !apArgs.command) {
+        if (extra?.paths && extra.paths.length > 0) {
+          apArgs.paths = extra.paths;
+          if (!apArgs.path) apArgs.path = extra.paths[0];
+        }
+        if ((toolName === 'run_command' || toolName === 'run_terminal' || toolName === 'run_in_background' || toolName === 'run_python') && !apArgs.command) {
           apArgs.command = description.replace(/^[^:：]+[：:]\s*/, '');
         }
         if (!apArgs.url) { const urlM = description.match(/https?:\/\/\S+/); if (urlM) apArgs.url = urlM[0]; }
@@ -219,9 +241,6 @@ export class ToolPolicies {
     }
     if (!forceConfirm && this._alwaysAllow.has(category)) { return Promise.resolve(true); }
 
-    return new Promise<boolean>((resolve) => {
-      this._pendingPermission = resolve;
-      this._cb.postToWebview({ type: 'permissionRequest', category, description, forceConfirm, diff });
-    });
+    return this._askUser(category, description, forceConfirm, diff);
   }
 }

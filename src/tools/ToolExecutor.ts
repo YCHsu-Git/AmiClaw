@@ -4,7 +4,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import { ToolCache } from './ToolCache';
 import { AuditEntry, ToolAuditLog, summarizeToolArgsForAudit } from './ToolAuditLog';
-import { ToolPermissionDiff, ToolPolicies } from './ToolPolicies';
+import { ToolPermissionDiff, ToolPermissionExtra, ToolPolicies } from './ToolPolicies';
 import type { ToolExecutorCallbacks } from './ToolTypes';
 import type { IToolProvider, ToolExecutionContext } from './providers/IToolProvider';
 import { GitProvider } from './providers/GitProvider';
@@ -89,8 +89,8 @@ export class ToolExecutor {
     this._hooks.push(createSlowToolWarningHook(this._callbacks.log));
   }
 
-  public requestPermission(category: string, description: string, toolName = '', diff?: ToolPermissionDiff): Promise<boolean> {
-    return this._policy.requestPermission(category, description, toolName, diff);
+  public requestPermission(category: string, description: string, toolName = '', diff?: ToolPermissionDiff, extra?: ToolPermissionExtra): Promise<boolean> {
+    return this._policy.requestPermission(category, description, toolName, diff, extra);
   }
 
   public hasPendingPermission(): boolean {
@@ -177,14 +177,18 @@ export class ToolExecutor {
     this._compareGuard = ownDir ? { ownDir } : null;
   }
 
-  private static readonly COMPARE_GUARD_PATH_KEYS = ['path', 'src', 'dest', 'new_path', 'a', 'b', 'path_a', 'path_b', 'root'];
+  private static readonly COMPARE_GUARD_PATH_KEYS = ['path', 'src', 'dest', 'new_path', 'a', 'b', 'path_a', 'path_b', 'root', 'file', 'cwd', 'include', 'output', 'output_dir', 'db_path'];
 
   private _normalizeForCompareGuard(raw: string, wsRoot: string): string {
     let p = raw.replace(/\\/g, '/');
     if (path.isAbsolute(raw)) {
-      const rootPosix = wsRoot.replace(/\\/g, '/');
-      if (p.toLowerCase().startsWith(rootPosix.toLowerCase())) { p = p.slice(rootPosix.length); }
+      const rootPosix = wsRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+      const lower = p.toLowerCase();
+      // 必須是路徑邊界：`/ws/proj-evil` 不是 `/ws/proj` 的子路徑
+      if (lower === rootPosix.toLowerCase() || lower.startsWith(rootPosix.toLowerCase() + '/')) { p = p.slice(rootPosix.length); }
     }
+    // 正規化 `..` / `.`：先前 `compare-results/own/../other/x` 能繞過前綴檢查而讀到其他模型的結果
+    p = path.posix.normalize(p);
     return p.replace(/^\.\//, '').replace(/^\/+/, '');
   }
 
@@ -200,6 +204,15 @@ export class ToolExecutor {
     }
     if (Array.isArray(args.paths)) {
       for (const v of args.paths as unknown[]) { if (typeof v === 'string' && v) { candidates.push(v); } }
+    }
+    // shell 指令裡直接寫 compare-results/<其他模型>/… 也要擋（cat / type / Get-Content / cp …）
+    const cmdText = [args.command, args.code].filter((v): v is string => typeof v === 'string').join('\n');
+    if (cmdText) {
+      for (const m of cmdText.matchAll(/compare-results[\\/]+([^\\/\s"'`;|&)]*)/g)) {
+        if (m[1] !== ownDir) {
+          return `\u{1F6AB} Compare \u6a21\u5f0f\u9650\u5236\uff1a\u6307\u4ee4\u4e2d\u5b58\u53d6\u4e86\u5176\u4ed6\u6a21\u578b\u7684\u6bd4\u8f03\u7d50\u679c\u76ee\u9304\u300ccompare-results/${m[1]}\u300d\uff0c\u8acb\u53ea\u5b58\u53d6\u4f60\u81ea\u5df1\u7684\u76ee\u9304\u300c${ownPrefix}\u300d\u3002`;
+        }
+      }
     }
     for (const raw of candidates) {
       const norm = this._normalizeForCompareGuard(raw, wsRoot);
@@ -470,7 +483,13 @@ export class ToolExecutor {
       if (!this._sandbox.isActive()) {
         this._sandbox.initShadow(Date.now().toString(36));
       }
-      const shadowArgs = this._sandbox.remapArgs(name, args);
+      let shadowArgs: Record<string, unknown>;
+      try {
+        shadowArgs = this._sandbox.remapArgs(name, args);
+      } catch (e) {
+        // 例如路徑位於工作區之外：拒絕，不可退回「直接寫真實檔案」
+        return `❌ 影子模式拒絕此操作：${e instanceof Error ? e.message : String(e)}`;
+      }
       const provider = this._providerMap.get(name);
       if (provider) {
         const ctx: ToolExecutionContext = {
@@ -479,7 +498,7 @@ export class ToolExecutor {
           audit: this._audit,
           wsRoot,
           folders,
-          requestPermission: (cat, desc, tool, diff) => this.requestPermission(cat, desc, tool ?? '', diff),
+          requestPermission: (cat, desc, tool, diff, extra) => this.requestPermission(cat, desc, tool ?? '', diff, extra),
           resolvePath,
           resolvePathSmart: resolvePathWithPriority,
           executeTool: (n, a) => this.executeTool(n, a),
@@ -495,7 +514,7 @@ export class ToolExecutor {
       audit: this._audit,
       wsRoot,
       folders,
-      requestPermission: (cat, desc, tool, diff) => this.requestPermission(cat, desc, tool ?? '', diff),
+      requestPermission: (cat, desc, tool, diff, extra) => this.requestPermission(cat, desc, tool ?? '', diff, extra),
       resolvePath,
       resolvePathSmart: resolvePathWithPriority,
       executeTool: (n, a) => this.executeTool(n, a),
@@ -531,7 +550,7 @@ export class ToolExecutor {
         audit: this._audit,
         wsRoot,
         folders,
-        requestPermission: (cat, desc, tool, diff) => this.requestPermission(cat, desc, tool ?? '', diff),
+        requestPermission: (cat, desc, tool, diff, extra) => this.requestPermission(cat, desc, tool ?? '', diff, extra),
         resolvePath,
         resolvePathSmart: resolvePathWithPriority,
         executeTool: (n, a) => this.executeTool(n, a),

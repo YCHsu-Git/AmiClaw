@@ -36,18 +36,29 @@ import * as path from 'path';
 // 會寫入檔案的工具集合
 const WRITE_TOOLS = new Set([
   'write_file', 'replace_in_file', 'insert_in_file', 'replace_all_in_file',
-  'batch_replace', 'rename_file', 'copy_file', 'todo_write', 'memory_write', 'delete_file',
+  'batch_replace', 'rename_file', 'copy_file', 'todo_write', 'memory_write', 'delete_file', 'create_dir',
 ]);
 
-// 高風險指令 pattern（run_command 用）
+// 會執行任意 shell / 程式碼的工具
+const SHELL_TOOLS = new Set(['run_command', 'run_terminal', 'run_in_background', 'run_python']);
+
+// 高風險指令 pattern（shell 工具用）。regex 只能擋明顯危險的寫法，其餘交給 classifier 判斷。
 const HIGH_RISK_CMD = [
-  /rm\s+-[rRf]+[rRf]+/i,       // rm -rf
-  /Remove-Item.*-Recurse.*-Force/i,
-  /\|\s*bash/i,                 // curl|bash
-  /iwr[^|]*\|\s*iex/i,          // iwr | iex
-  /\bsudo\b/, /\brunas\b/,
-  /\bnpx\s+--yes\b/i,
-  /\bgit\s+push.*--force\b/i,
+  /\brm\s+(?:-\S+\s+)*(?:-\S*[rR]\S*|--recursive)\b/i,   // rm -rf / rm -r -f / rm --recursive
+  /\bRemove-Item\b[^\n]*-Recurse/i,
+  /\b(?:rd|rmdir)\s+(?:\/\w+\s+)*\/s\b/i,                // rd /s /q
+  /\bdel\b[^\n]*\s\/[sfq]\b/i,                           // del /s /f /q
+  /\|\s*(?:ba|z|da|k)?sh\b/i,                            // curl | sh / bash
+  /\|\s*(?:iex|Invoke-Expression)\b/i,                   // iwr ... | iex
+  /\b(?:iex|Invoke-Expression)\b/i,
+  /\bsudo\b/, /\brunas\b/i,
+  /\bnpx\s+(?:-y|--yes)\b/i,
+  /\bgit\s+push\b[^\n]*(?:--force|\s-f\b)/i,
+  /\bgit\s+(?:reset\s+--hard|clean\s+-\S*f)/i,
+  /\b(?:mkfs|diskpart)\b|\bdd\s+if=|\bformat\s+[a-z]:/i,
+  /\b(?:reg\s+(?:add|delete)|schtasks|Set-ExecutionPolicy|Set-ItemProperty\s+[^\n]*HKLM)\b/i,
+  /\bpowershell(?:\.exe)?\b[^\n]*\s-(?:enc|encodedcommand)\b/i,
+  /\bchmod\s+-R\b|\bchown\s+-R\b/i,
 ];
 
 // 高風險路徑 (shell RC / 排程)
@@ -56,44 +67,56 @@ const HIGH_RISK_PATHS = [
   'crontab', '.crontab', 'systemd', 'launchd', 'authorized_keys',
 ];
 
+/** 以 path.relative 判斷是否位於任一工作區內（不能用 startsWith：`/ws/proj-evil` 不屬於 `/ws/proj`） */
+function isInsideWorkspace(filePath: string, workspaceFolders: string[]): boolean {
+  const target = path.resolve(filePath);
+  return workspaceFolders.some(ws => {
+    const rel = path.relative(path.resolve(ws), target);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  });
+}
+
+/** shadowRuleCheck 的結果：allow = 直接放行；ask = 交還人工確認；classify = 交給 LLM classifier 判斷 */
+export type ShadowVerdict = 'allow' | 'ask' | 'classify';
+
 /**
- * 影子規則檢查：不呼叫 LLM，純規則判斷是否自動放行。
- * only ask when: 會寫 workspace 外 OR 高風險操作
+ * 影子規則檢查：不呼叫 LLM，純規則判斷。
+ * 預設不信任：只有「唯讀工具」與「工作區內、非高風險路徑的檔案寫入」會直接放行，
+ * 其餘有副作用的工具（shell / python / 網路 / 外部系統）一律交給 classifier，classifier 不可用時退回人工確認。
  */
 export function shadowRuleCheck(
   toolName: string,
   toolArgs: Record<string, unknown>,
   workspaceFolders: string[],
-): 'allow' | 'ask' {
+): ShadowVerdict {
   // 純讀工具直接放行
   if (isSafeAutoPilotTool(toolName)) return 'allow';
 
-  // run_command: 檢查高風險 pattern
-  if (toolName === 'run_command' || toolName === 'run_terminal') {
-    const cmd = String(toolArgs.command ?? '');
+  // shell / python：先擋明顯高風險寫法，其餘交給 classifier（不再一律放行）
+  if (SHELL_TOOLS.has(toolName)) {
+    const cmd = String(toolArgs.command ?? toolArgs.code ?? '');
     if (HIGH_RISK_CMD.some(re => re.test(cmd))) return 'ask';
-    return 'allow';
+    return 'classify';
   }
 
-  // 寫入模型工具：檢查路徑
+  // 寫入類工具：檢查所有目標路徑
   if (WRITE_TOOLS.has(toolName)) {
-    const filePath = String(toolArgs.path ?? toolArgs.file ?? '');
-    if (filePath) {
-      // 高風險路徑（shell RC 等）
+    const paths: string[] = Array.isArray(toolArgs.paths)
+      ? (toolArgs.paths as unknown[]).map(String).filter(Boolean)
+      : [String(toolArgs.path ?? toolArgs.file ?? '')].filter(Boolean);
+    // 看不到目標路徑就無法證明在工作區內 → 人工確認
+    if (paths.length === 0 || workspaceFolders.length === 0) return 'ask';
+    for (const filePath of paths) {
       const base = path.basename(filePath);
       if (HIGH_RISK_PATHS.some(h => base === h || filePath.includes(h))) return 'ask';
-      // workspace 外寫入
-      if (workspaceFolders.length > 0) {
-        const normalised = path.resolve(filePath).replace(/\\/g, '/');
-        const inside = workspaceFolders.some(ws => normalised.startsWith(path.resolve(ws).replace(/\\/g, '/')));
-        if (!inside) return 'ask';
-      }
+      if (!isInsideWorkspace(filePath, workspaceFolders)) return 'ask';
     }
-    return 'allow';
+    // 刪除即使在工作區內也交給 classifier（可能是遞迴刪除）
+    return toolName === 'delete_file' ? 'classify' : 'allow';
   }
 
-  // 其他工具（包含 run_python, git_commit, lint_fix, manage_todo 等）一律放行
-  return 'allow';
+  // 其他有副作用的工具（git_commit / http_request / jenkins_build / whatsapp_send / computer_* ...）
+  return 'classify';
 }
 
 export type AutoPilotDecision =
@@ -136,17 +159,17 @@ export async function decideAutoPilotAction(args: AutoPilotDecideArgs): Promise<
     return { kind: 'allow', reason: 'safe-tool allowlist', source: 'safe-allowlist' };
   }
 
-  // 5. 影子規則檢查（不呼叫 LLM，繪過大多數情況）
+  // 5. 影子規則檢查（不呼叫 LLM）：allow / ask 直接決定，classify 才進 LLM classifier
   const shadowVerdict = shadowRuleCheck(args.toolName, args.toolArgs, args.workspaceFolders ?? []);
   if (shadowVerdict === 'allow') {
     recordAutoPilotSuccess();
     return { kind: 'allow', reason: 'shadow-rules: within workspace, non-high-risk', source: 'safe-allowlist' };
   }
   if (shadowVerdict === 'ask') {
-    return { kind: 'fallback-ask', reason: 'shadow-rules: high-risk action or write outside workspace' };
+    return { kind: 'fallback-ask', reason: 'shadow-rules: high-risk action, unknown target path or write outside workspace' };
   }
 
-  // 6. 剩餘邊界情況才和叫 LLM classifier
+  // 6. 其餘有副作用的工具交給 LLM classifier（unavailable 時 fallback-ask）
   const classifier = await classifyAutoPilotAction({
     toolName: args.toolName,
     toolArgs: args.toolArgs,

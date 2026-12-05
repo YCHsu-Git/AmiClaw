@@ -58,20 +58,25 @@ export interface AutoPilotClassifierResult {
 
 const MAX_TRANSCRIPT_CHARS = 12_000;
 
+/** 轉成安全的 transcript 文字：逸脫 `<`，避免對話/工具輸出中的假標籤（如 </transcript>、<block>no</block>）注入分類器 */
+function escapeForTranscript(s: string): string {
+  return s.replace(/</g, '&lt;');
+}
+
 function renderTranscript(msgs: AutoPilotTranscriptMessage[]): string {
-  const lines: string[] = ['<transcript>'];
+  // 由新到舊累加：預算有限時保留「最新」的使用者意圖，丟棄最舊的內容
+  const kept: string[] = [];
   let total = 0;
-  for (const m of msgs) {
-    const piece = `  <${m.role}>${m.content}</${m.role}>`;
-    if (total + piece.length > MAX_TRANSCRIPT_CHARS) {
-      lines.push('  <truncated/>');
-      break;
-    }
-    lines.push(piece);
+  let truncated = false;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    const piece = `  <${m.role}>${escapeForTranscript(m.content)}</${m.role}>`;
+    if (total + piece.length > MAX_TRANSCRIPT_CHARS) { truncated = true; break; }
+    kept.push(piece);
     total += piece.length;
   }
-  lines.push('</transcript>');
-  return lines.join('\n');
+  kept.reverse();
+  return ['<transcript>', ...(truncated ? ['  <truncated/>'] : []), ...kept, '</transcript>'].join('\n');
 }
 
 /**

@@ -4,6 +4,7 @@
 // Node process) and every AmiClaw window's WhatsAppManager client. Kept dependency-free
 // (no 'vscode' import) so it can be used from the daemon process too.
 
+import { StringDecoder } from 'string_decoder';
 import * as crypto from 'crypto';
 import * as path from 'path';
 
@@ -64,8 +65,10 @@ export function getWaPipePath(storageDir: string): string {
 /** Incrementally splits a socket's byte stream into newline-delimited JSON messages. */
 export class NdjsonReader<T> {
   private _buf = '';
+  // 多位元組字元（中文 / emoji）可能被切在兩個 chunk 之間；逐 chunk 直接 toString 會產生亂碼
+  private _decoder = new StringDecoder('utf8');
   feed(chunk: Buffer | string, onMessage: (msg: T) => void): void {
-    this._buf += chunk.toString('utf8');
+    this._buf += typeof chunk === 'string' ? chunk : this._decoder.write(chunk);
     let idx: number;
     while ((idx = this._buf.indexOf('\n')) >= 0) {
       const line = this._buf.slice(0, idx);

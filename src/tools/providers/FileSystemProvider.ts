@@ -364,7 +364,7 @@ export class FileSystemProvider implements IToolProvider {
     const fpath = ctx.resolvePath(args.path as string || '');
     const oldStr = args.old_str as string; const newStr = args.new_str as string;
     if (!fpath || oldStr === undefined) return '請提供 path、old_str、new_str 參數';
-    if (!await ctx.requestPermission('write', `全部取代 in ${fpath}: "${oldStr.slice(0,40)}"`, 'replace_all_in_file')) return '使用者已拒絕操作';
+    if (!await ctx.requestPermission('write', `全部取代 in ${fpath}: "${oldStr.slice(0,40)}"`, 'replace_all_in_file', undefined, { paths: [fpath] })) return '使用者已拒絕操作';
     const original = Buffer.from(await vscode.workspace.fs.readFile(vscode.Uri.file(fpath))).toString('utf8');
     if (!original.includes(oldStr)) return `找不到字串: "${oldStr.slice(0,60)}" 於 ${fpath}`;
     const count = original.split(oldStr).length - 1;
@@ -442,6 +442,8 @@ export class FileSystemProvider implements IToolProvider {
     const item = (args.item as string || '').trim(); if (!item) return '請提供 item 參數';
     const checked = !!(args.checked as boolean);
     const fpath = ctx.resolvePath((args.path as string) || 'TODO.md');
+    // 模型指定自訂 path 時才需核准（預設 TODO.md 屬於一般待辦寫入）；避免此工具變成「免核准的任意檔案寫入」
+    if (args.path && !await ctx.requestPermission('write', `寫入待辦清單: ${fpath}`, 'todo_write', undefined, { paths: [fpath] })) return '使用者已拒絕操作';
     let text = ''; try { text = Buffer.from(await vscode.workspace.fs.readFile(vscode.Uri.file(fpath))).toString('utf8'); } catch { text = '# TODO\n'; }
     const unc = `- [ ] ${item}`, chk = `- [x] ${item}`, target = checked ? chk : unc;
     let updated = text;
@@ -472,6 +474,8 @@ export class FileSystemProvider implements IToolProvider {
     const title = (args.title as string || '').trim(); const content = (args.content as string || '').trim();
     const action = (args.action as string || 'append');     const fpath = this._memoryFilePath(args, ctx);
     if (!title && action !== 'replace') return '請提供 title 參數';
+    // 自訂 path 才需核准（預設為 <workspace>/.amiclaw/memory/MEMORY.md）
+    if (args.path && !await ctx.requestPermission('write', `寫入記憶檔: ${fpath}`, 'memory_write', undefined, { paths: [fpath] })) return '使用者已拒絕操作';
     let text = ''; try { text = Buffer.from(await vscode.workspace.fs.readFile(vscode.Uri.file(fpath))).toString('utf8'); } catch { text = '# Memory\n'; }
     const ts = new Date().toISOString().slice(0, 10);
     let updated = text;
@@ -494,7 +498,7 @@ export class FileSystemProvider implements IToolProvider {
     const src = ctx.resolvePath(args.src as string || args.path as string || '');
     const dst = ctx.resolvePath(args.dest as string || args.new_path as string || '');
     if (!src || !dst) return '請提供 src 與 dest 參數';
-    if (!await ctx.requestPermission('write', `重新命名: ${src} → ${dst}`, 'rename_file')) return '使用者已拒絕操作';
+    if (!await ctx.requestPermission('write', `重新命名: ${src} → ${dst}`, 'rename_file', undefined, { paths: [src, dst] })) return '使用者已拒絕操作';
     try { await vscode.workspace.fs.rename(vscode.Uri.file(src), vscode.Uri.file(dst), { overwrite: !!(args.overwrite as boolean) }); ctx.cache.delete(`rf:${src}`); ctx.cache.delete(`rf:${dst}`); ctx.callbacks.postToWebview({ type: 'fileModified', filePath: dst, op: 'rename', ts: Date.now() }); return `已重新命名: ${src} → ${dst}`; } catch(e) { return `rename_file 錯誤: ${e}`; }
   }
 
@@ -503,7 +507,7 @@ export class FileSystemProvider implements IToolProvider {
     const src = ctx.resolvePath(args.src as string || args.path as string || '');
     const dst = ctx.resolvePath(args.dest as string || args.new_path as string || '');
     if (!src || !dst) return '請提供 src 與 dest 參數';
-    if (!await ctx.requestPermission('write', `複製: ${src} → ${dst}`, 'copy_file')) return '使用者已拒絕操作';
+    if (!await ctx.requestPermission('write', `複製: ${src} → ${dst}`, 'copy_file', undefined, { paths: [src, dst] })) return '使用者已拒絕操作';
     try { await vscode.workspace.fs.copy(vscode.Uri.file(src), vscode.Uri.file(dst), { overwrite: !!(args.overwrite as boolean) }); ctx.cache.delete(`rf:${dst}`); ctx.callbacks.postToWebview({ type: 'fileModified', filePath: dst, op: 'write', ts: Date.now() }); return `已複製: ${src} → ${dst}`; } catch(e) { return `copy_file 錯誤: ${e}`; }
   }
 
@@ -557,8 +561,11 @@ export class FileSystemProvider implements IToolProvider {
 
   // ── delete_file ───────────────────────────────────────────────────────────────
   private async _deleteFile(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<string> {
-    const fpath = ctx.resolvePath(args.path as string);
-    if (!await ctx.requestPermission('delete', `刪除: ${fpath}`, 'delete_file')) return '使用者已拒絕刪除操作';
+    const rawPath = ((args.path as string) || '').trim();
+    // 缺少 path 時 resolvePath('') 會解析成工作區根目錄 → 整個專案被刪，必須拒絕
+    if (!rawPath) return '請提供 path 參數';
+    const fpath = ctx.resolvePath(rawPath);
+    if (!await ctx.requestPermission('delete', `刪除: ${fpath}${(args.recursive as boolean) ? '（遞迴）' : ''}`, 'delete_file', undefined, { paths: [fpath] })) return '使用者已拒絕刪除操作';
     await vscode.workspace.fs.delete(vscode.Uri.file(fpath), { recursive: (args.recursive as boolean) ?? false });
     ctx.cache.delete(`rf:${fpath}`); ctx.cache.delete(`ld:${path.dirname(fpath)}`);
     return `已刪除 ${fpath}`;
@@ -566,7 +573,15 @@ export class FileSystemProvider implements IToolProvider {
 
   // ── create_dir ────────────────────────────────────────────────────────────────
   private async _createDir(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<string> {
-    const dpath = ctx.resolvePath(args.path as string);
+    const rawDir = ((args.path as string) || '').trim();
+    if (!rawDir) return '請提供 path 參數';
+    const dpath = ctx.resolvePath(rawDir);
+    // 工作區內建目錄屬低風險、免核准；工作區外才需要使用者確認
+    const insideWs = ctx.folders.some(f => {
+      const rel = path.relative(f.uri.fsPath, dpath);
+      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    });
+    if (!insideWs && !await ctx.requestPermission('write', `建立目錄（工作區外）: ${dpath}`, 'create_dir', undefined, { paths: [dpath] })) return '使用者已拒絕操作';
     await vscode.workspace.fs.createDirectory(vscode.Uri.file(dpath));
     return `已建立目錄 ${dpath}`;
   }

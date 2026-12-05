@@ -24,7 +24,8 @@ export const SHADOW_WRITE_TOOLS = new Set([
 export class SandboxManager implements ISandboxManager {
   private _state: ShadowWorkspaceState = { status: 'idle', shadowDir: '', files: [] };
   private _wsRoot = '';
-
+  /** rollback 後延遲切回 idle 的 timer；新的 initShadow 必須先取消，否則會把剛建立的 shadow 設回 idle */
+  private _idleTimer: NodeJS.Timeout | undefined;
   // 🛠️ [DEMO] 模擬修改標記
   // 🛠️ [DEMO] 模擬修改標記
   constructor(
@@ -46,6 +47,7 @@ export class SandboxManager implements ISandboxManager {
 
   initShadow(sessionId: string): void {
     if (this.isActive()) { this.rollback(); }
+    if (this._idleTimer) { clearTimeout(this._idleTimer); this._idleTimer = undefined; }
     this._wsRoot = (vscode.workspace.workspaceFolders ?? [])[0]?.uri.fsPath ?? process.cwd();
     const shadowDir = path.join(os.tmpdir(), `ami-shadow-${sessionId}-${Date.now()}`);
     fs.mkdirSync(shadowDir, { recursive: true });
@@ -55,9 +57,12 @@ export class SandboxManager implements ISandboxManager {
   }
 
   mapToShadow(originalPath: string): string {
-    const rel = path.isAbsolute(originalPath)
-      ? path.relative(this._wsRoot, originalPath)
-      : originalPath;
+    const abs = path.isAbsolute(originalPath) ? originalPath : path.join(this._wsRoot, originalPath);
+    const rel = path.relative(this._wsRoot, abs);
+    // 工作區之外（含 `..` 穿越）的路徑不能映射進影子區，否則寫入會逃出影子目錄直接落在真實檔案系統
+    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+      throw new Error(`路徑位於工作區之外，影子模式不允許: ${originalPath}`);
+    }
     return path.join(this._state.shadowDir, rel);
   }
 
@@ -92,8 +97,14 @@ export class SandboxManager implements ISandboxManager {
       f.op !== 'delete' && (f.original.endsWith('.ts') || f.original.endsWith('.tsx'))
     );
     if (tsFiles.length > 0 && errors.length === 0) {
+      // 路徑會被拼進 shell 指令字串：含 shell 特殊字元者不檢查（避免指令注入）
+      const unsafe = tsFiles.find(f => /["`$%&|<>;\r\n]/.test(f.shadow));
+      if (unsafe) {
+        errors.push({ file: unsafe.original, message: '檔案路徑含有 shell 特殊字元，略過 TypeScript 檢查' });
+      }
       const filePaths = tsFiles.map(f => `"${f.shadow}"`).join(' ');
       try {
+        if (unsafe) throw new Error('unsafe path');
         execSync(`tsc --noEmit --allowJs --skipLibCheck ${filePaths}`, { timeout: 30000, cwd: this._wsRoot });
         output += '✅ TypeScript 語法檢查通過\n';
         tsFiles.forEach(f => { f.verified = true; });
@@ -128,6 +139,11 @@ export class SandboxManager implements ISandboxManager {
     const committed: string[] = [];
     for (const entry of this._state.files) {
       try {
+        // 提交目標必須在工作區內（防止 ../ 穿越或被竄改的 entry 覆寫／刪除工作區外的檔案）
+        const relToWs = path.relative(this._wsRoot, entry.original);
+        if (relToWs === '..' || relToWs.startsWith('..' + path.sep) || path.isAbsolute(relToWs)) {
+          throw new Error('提交目標位於工作區之外，已拒絕');
+        }
         if (entry.op === 'delete') {
           fs.rmSync(entry.original, { force: true });
         } else {
@@ -143,8 +159,9 @@ export class SandboxManager implements ISandboxManager {
     }
     this._state.status = 'committed';
     this._notify();
-    // 清理暫存區
-    setTimeout(() => this._cleanup(), 3000);
+    // 清理暫存區：只清「這一次」的 shadowDir，避免 3 秒內新建立的 shadow 被誤刪
+    const doneDir = this._state.shadowDir;
+    setTimeout(() => this._cleanup(doneDir), 3000);
     return committed;
   }
 
@@ -153,9 +170,14 @@ export class SandboxManager implements ISandboxManager {
     this._cleanup();
     this._state = { status: 'rolled_back', shadowDir: '', files: [] };
     this._notify();
-    setTimeout(() => {
-      this._state = { status: 'idle', shadowDir: '', files: [] };
-      this._notify();
+    if (this._idleTimer) { clearTimeout(this._idleTimer); }
+    this._idleTimer = setTimeout(() => {
+      this._idleTimer = undefined;
+      // 僅在仍停留於 rolled_back 時才切回 idle（期間若已 initShadow 就不要動它）
+      if (this._state.status === 'rolled_back') {
+        this._state = { status: 'idle', shadowDir: '', files: [] };
+        this._notify();
+      }
     }, 2000);
   }
 
@@ -169,6 +191,10 @@ export class SandboxManager implements ISandboxManager {
     toolName: string,
     args: Record<string, unknown>,
   ): Record<string, unknown> {
+    // batch_replace 以 glob（include）指定目標，無法映射到影子區 → 拒絕，避免直接改到真實工作區
+    if (toolName === 'batch_replace') {
+      throw new Error('影子模式尚不支援 batch_replace（glob 無法映射到影子區）');
+    }
     const remapped: Record<string, unknown> = { ...args };
     for (const key of PATH_KEYS) {
       if (typeof remapped[key] === 'string' && remapped[key]) {
@@ -177,8 +203,10 @@ export class SandboxManager implements ISandboxManager {
         // 確保影子目錄存在
         fs.mkdirSync(path.dirname(shadow), { recursive: true });
         // 若是讀類路徑且原始檔案存在但影子不存在，先複製過去（copy-on-write）
-        if (fs.existsSync(orig) && !fs.existsSync(shadow)) {
-          try { fs.copyFileSync(orig, shadow); } catch { /* ignore */ }
+        // 相對路徑必須以工作區為基準解析，否則 existsSync 以 process.cwd() 判斷會誤判而略過複製
+        const origAbs = path.isAbsolute(orig) ? orig : path.join(this._wsRoot, orig);
+        if (fs.existsSync(origAbs) && !fs.existsSync(shadow)) {
+          try { fs.copyFileSync(origAbs, shadow); } catch { /* ignore */ }
         }
         remapped[key] = shadow;
       }
@@ -208,10 +236,10 @@ export class SandboxManager implements ISandboxManager {
 
   // ── helpers ────────────────────────────────────────────────────────────────
 
-  private _cleanup(): void {
+  private _cleanup(dir: string = this._state.shadowDir): void {
     try {
-      if (this._state.shadowDir && fs.existsSync(this._state.shadowDir)) {
-        fs.rmSync(this._state.shadowDir, { recursive: true, force: true });
+      if (dir && fs.existsSync(dir)) {
+        fs.rmSync(dir, { recursive: true, force: true });
       }
     } catch { /* ignore cleanup errors */ }
   }

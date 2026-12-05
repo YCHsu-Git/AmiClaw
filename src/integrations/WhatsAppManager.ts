@@ -112,8 +112,25 @@ export class WhatsAppManager {
     });
   }
 
-  private async _ensureIpc(): Promise<net.Socket> {
-    if (this._ipcSocket && !this._ipcSocket.destroyed) return this._ipcSocket;
+  /** 併發呼叫（例如 tryAutoReconnect 與 notifyOwner 同時進來）共用同一個連線 promise，否則會開兩條 socket、訊息被處理兩次、第一條洩漏 */
+  private _ipcConnecting: Promise<net.Socket> | null = null;
+
+  private _ensureIpc(): Promise<net.Socket> {
+    if (this._ipcSocket && !this._ipcSocket.destroyed) return Promise.resolve(this._ipcSocket);
+    if (!this._ipcConnecting) {
+      this._ipcConnecting = this._ensureIpcInner().finally(() => { this._ipcConnecting = null; });
+    }
+    return this._ipcConnecting;
+  }
+
+  /** 面板 dispose 時呼叫：關閉與 daemon 的 socket。否則舊 socket 仍是 daemon 的 primary client，新視窗永遠無法成為 primary，WhatsApp 觸發就此失效 */
+  public dispose(): void {
+    const sock = this._ipcSocket;
+    this._ipcSocket = null;
+    try { sock?.destroy(); } catch { /* ignore */ }
+  }
+
+  private async _ensureIpcInner(): Promise<net.Socket> {
     const pipePath = getWaPipePath(this._storageDir);
     try {
       const sock = await this._connectPipe(pipePath, 700);
@@ -243,7 +260,7 @@ export class WhatsAppManager {
     // fromMe=true 表示自己送出的訊息；但若 remoteJid 是自己的號碼（Note to self），仍允許觸發 Agent
     if (fromMe) {
       const myPhone = this._daemonPhone || this._context.globalState.get<string>('amiAiClaw.waPhone', '');
-      // remoteJid 可能含設備號 :N（如 886919327569:5@s.whatsapp.net），需一併去除
+      // remoteJid 可能含設備號 :N（如 886912345678:5@s.whatsapp.net），需一併去除
       const remotePhone = remoteJid.replace(/@.+/, '').replace(/:.*/, '');
       // @lid 是 WhatsApp LID 格式（隱私保護的混淆 ID），fromMe=true 時必然是自己的設備，直接放行
       const isLid = remoteJid.endsWith('@lid');
@@ -282,7 +299,7 @@ export class WhatsAppManager {
 
     // @lid 是 WhatsApp 隱私混淆 ID，fromMe=true 時必然是自己，senderPhone 改用已知的 myPhone
     const isLidJid = remoteJid.endsWith('@lid');
-    // 去除 remoteJid 中的設備號 :N（如 886919327569:5@s.whatsapp.net → 886919327569）
+    // 去除 remoteJid 中的設備號 :N（如 886912345678:5@s.whatsapp.net → 886912345678）
     const rawSenderPhone = remoteJid.replace(/@.+/, '').replace(/:.*/, '');
     const ownPhone = this._daemonPhone || this._context.globalState.get<string>('amiAiClaw.waPhone', '');
     const senderPhone = (fromMe && isLidJid)
@@ -316,12 +333,13 @@ export class WhatsAppManager {
       return;
     }
 
-    // 白名單過濾：fromMe+@lid 必然是本人，直接放行；其他號碼需比對白名單
+    // 白名單過濾：本人（fromMe 或來自自己的號碼）直接放行；其他號碼必須在白名單內。
+    // 白名單為空 = 只接受本人，絕不是「全部放行」（WA 觸發的 Agent 會自動核准 read/write/run）。
     // （必須先於 /module 指令：該指令會改寫全域 waAgentModel 設定）
     const pcfg = vscode.workspace.getConfiguration('amiAiClaw');
     const allowedSenders = pcfg.get<string[]>('waAgentAllowedSenders', []);
-    const skipWhitelist = fromMe && isLidJid;
-    const senderAllowed = skipWhitelist || allowedSenders.length === 0 || allowedSenders.includes(senderPhone);
+    const isOwner = fromMe || (!!ownPhone && senderPhone === ownPhone);
+    const senderAllowed = isOwner || allowedSenders.includes(senderPhone);
 
     // ── /module 內建指令（優先於 Agent，僅限白名單內的發送者）────────────────
     const trimmed = text.trim();

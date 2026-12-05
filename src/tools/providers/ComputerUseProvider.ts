@@ -23,12 +23,12 @@ export class ComputerUseProvider implements IToolProvider {
 
   execute(name: string, args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<string> {
     switch (name) {
-      case 'computer_screenshot':      return this._screenshot(args);
+      case 'computer_screenshot':      return this._screenshot(args, ctx);
       case 'computer_type':            return this._type(args, ctx);
       case 'computer_key':             return this._key(args, ctx);
       case 'computer_click':           return this._click(args, ctx);
       case 'computer_scroll':          return this._scroll(args, ctx);
-      case 'computer_clipboard_read':  return this._clipRead();
+      case 'computer_clipboard_read':  return this._clipRead(ctx);
       case 'computer_clipboard_write': return this._clipWrite(args, ctx);
       default: return Promise.resolve(`ComputerUseProvider: unknown "${name}"`);
     }
@@ -69,26 +69,31 @@ export class ComputerUseProvider implements IToolProvider {
 
   // ── computer_screenshot ──────────────────────────────────────────────────
 
-  private async _screenshot(args: Record<string, unknown>): Promise<string> {
+  private async _screenshot(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<string> {
     const wsRoot = (vscode.workspace.workspaceFolders ?? [])[0]?.uri.fsPath ?? process.cwd();
     const rawPath = args.save_path as string
       || path.join(wsRoot, '.amiclaw', 'outputs', `screenshot_${Date.now()}.png`);
     const savePath = rawPath.replace(/\\/g, '/');  // Python accepts forward slashes on Windows
 
+    const allowed = await ctx.requestPermission('any', `螢幕截圖 → ${rawPath}`, 'computer_screenshot');
+    if (!allowed) return '使用者已拒絕';
+
     const outputDir = path.dirname(rawPath);
     try { fs.mkdirSync(outputDir, { recursive: true }); } catch { /* ignore */ }
 
-    // Optional region: [left, top, width, height]
-    const region = args.region as number[] | undefined;
-    const regionArg = region && region.length === 4
-      ? `region=(${region[0]},${region[1]},${region[2]},${region[3]})`
+    // Optional region: [left, top, width, height] — 僅接受有限整數，避免把任意文字拼進 Python 原始碼
+    const region = Array.isArray(args.region) ? (args.region as unknown[]).map(Number) : undefined;
+    const regionArg = region && region.length === 4 && region.every(Number.isFinite)
+      ? `region=(${region.map(Math.trunc).join(',')})`
       : '';
 
+    // 路徑以 JSON 字串字面值傳入（合法的 Python 字串），不直接拼進 '...' 內
     const code = [
       'import pyautogui',
+      `save_path = ${JSON.stringify(savePath)}`,
       `img = pyautogui.screenshot(${regionArg})`,
-      `img.save('${savePath}')`,
-      `print(f"Saved: ${savePath} ({img.width}x{img.height})")`,
+      'img.save(save_path)',
+      'print(f"Saved: {save_path} ({img.width}x{img.height})")',
     ].join('\n');
 
     const result = await this._pyauto(code);
@@ -181,7 +186,10 @@ export class ComputerUseProvider implements IToolProvider {
 
   // ── clipboard ────────────────────────────────────────────────────────────
 
-  private async _clipRead(): Promise<string> {
+  private async _clipRead(ctx: ToolExecutionContext): Promise<string> {
+    // 剪貼簿可能含密碼 / token，讀取需使用者核准
+    const allowed = await ctx.requestPermission('any', '讀取剪貼簿內容', 'computer_clipboard_read');
+    if (!allowed) return '使用者已拒絕';
     const text = await vscode.env.clipboard.readText();
     if (!text) return '（剪貼板為空）';
     return text.length > 4000

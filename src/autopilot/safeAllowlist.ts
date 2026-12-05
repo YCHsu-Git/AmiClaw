@@ -25,7 +25,8 @@ export const AUTOPILOT_SAFE_TOOLS: ReadonlySet<string> = new Set([
   // 記憶 / TODO 唯讀
   'memory_read',
   // Jira / Bitbucket / Jenkins / Rovo / WhatsApp 唯讀（純查詢，不發訊）
-  'jira_fetch', 'jira_search', 'jira_open', 'jira_attachment_download',
+  // 注意：jira_attachment_download 會寫檔並帶 Jira 憑證發出請求，不屬於唯讀，不可列入
+  'jira_fetch', 'jira_search', 'jira_open',
   'jenkins_status',
   'whatsapp_status',
   'rovo_ask',

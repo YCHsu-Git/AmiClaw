@@ -21,7 +21,7 @@ services:
     image: ollama/ollama:latest
     container_name: ollama-server
     ports:
-      - "11434:11434"           # VS Code extension connects here by default
+      - "127.0.0.1:11434:11434"           # VS Code extension connects here by default
     volumes:
       - ollama-data:/root/.ollama  # persist downloaded models between restarts
     restart: unless-stopped

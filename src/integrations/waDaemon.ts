@@ -39,6 +39,8 @@ class WaDaemon {
   private _connectedAt = 0;
   private _phone = '';
   private _wa440RetryCount = 0;
+  /** 暫時性斷線（網路中斷 / 408 / 503…）的自動重連次數；成功連上後歸零 */
+  private _reconnectAttempts = 0;
   private _lastActiveSendJid = '';
   /** daemon 自己送出（例如上線問候語）的文字，短暫記錄以濾掉自己的 echo，避免重新觸發 Agent。 */
   private readonly _daemonSentTexts = new Set<string>();
@@ -188,6 +190,7 @@ class WaDaemon {
       case 'send': {
         if (!this._sock || !this._connected) { this._respondErr(socket, req.id, '尚未連線'); return; }
         try {
+          this._rememberSent(req.text);
           await this._sock.sendMessage(req.jid, { text: req.text });
           this._respond(socket, req.id, { kind: 'text', text: 'sent' });
         } catch (e) { this._respondErr(socket, req.id, String(e)); }
@@ -195,12 +198,24 @@ class WaDaemon {
       }
       case 'notifyOwner': {
         if (this._sock && this._connected && this._lastActiveSendJid) {
+          this._rememberSent(req.text);
           try { await this._sock.sendMessage(this._lastActiveSendJid, { text: req.text }); } catch (e) { log('notifyOwner error: ' + String(e)); }
         }
         this._respond(socket, req.id, { kind: 'void' });
         return;
       }
     }
+  }
+
+  /**
+   * 登記「我們自己送出的文字」：note-to-self 時 Baileys 會把這則訊息以 fromMe 回送；
+   * 若不登記，agent 的回覆（送到自己的 JID）會被當成使用者的新指令而再觸發一次 agent，形成無限迴圈。
+   * （先前只有問候語有登記，notifyOwner / send 都沒有。）
+   */
+  private _rememberSent(text: string): void {
+    if (!text) return;
+    this._daemonSentTexts.add(text);
+    setTimeout(() => { this._daemonSentTexts.delete(text); }, 60_000);
   }
 
   private _resolvePendingConnect(text: string): void {
@@ -300,6 +315,7 @@ class WaDaemon {
           this._connected = true;
           this._connectedAt = Date.now();
           this._wa440RetryCount = 0;
+          this._reconnectAttempts = 0;
           this._connecting = false;
           try {
             const creds = sock['authState'] as Record<string, unknown> | undefined;
@@ -360,6 +376,20 @@ class WaDaemon {
           else if (statusCode === 500) closeMsg = `❌ 連線會話錯誤 (500 badSession)，請重新呼叫 whatsapp_connect${errMsg ? '\n' + errMsg : ''}`;
           else closeMsg = `❌ 連線已中斷 (code: ${statusCode ?? 'unknown'})${errMsg ? '\n' + errMsg : ''}`;
           this._resolvePendingConnect(closeMsg);
+          // 暫時性斷線（408 逾時 / 503 服務不可用 / 428 / 網路中斷等）自動重連：先前除了 515 / 440 之外一律停擺，
+          // 橋接器就此死掉，要手動再呼叫 whatsapp_connect 才會恢復。loggedOut / 405 / 500 屬於需要人工處理，不重連。
+          const permanent = statusCode === DisconnectReason.loggedOut || statusCode === 405 || statusCode === 500;
+          if (!permanent && this._reconnectAttempts < 6) {
+            const delayMs = Math.min(60_000, 2_000 * Math.pow(2, this._reconnectAttempts));
+            this._reconnectAttempts++;
+            log(`transient disconnect (code ${statusCode ?? 'unknown'}), reconnect #${this._reconnectAttempts} in ${Math.round(delayMs / 1000)}s`);
+            setTimeout(() => {
+              if (!this._connected && !this._connecting) {
+                this._connecting = true;
+                startInner().catch(e3 => { this._connecting = false; log('auto-reconnect error: ' + String(e3)); });
+              }
+            }, delayMs);
+          }
         }
       });
 
@@ -381,8 +411,12 @@ class WaDaemon {
           if (remoteJid) {
             const isLid = remoteJid.endsWith('@lid');
             const rawPhone = remoteJid.replace(/@.+/, '').replace(/:.*/, '');
-            this._lastActiveSendJid = (isLid && this._phone) ? `${this._phone}@s.whatsapp.net` : remoteJid;
-            void rawPhone;
+            // notifyOwner 的收件人只能是「自己」：僅在 note-to-self（自己的號碼，或 fromMe 的 @lid 聊天）時更新，
+            // 不可因陌生人 / 群組 / status@broadcast 來訊而把心跳、Agent 進度與任務內容寄給對方
+            const isSelfChat = (isLid && fromMe) || (!!this._phone && rawPhone === this._phone);
+            if (isSelfChat) {
+              this._lastActiveSendJid = this._phone ? `${this._phone}@s.whatsapp.net` : remoteJid;
+            }
           }
           this._broadcast({
             event: 'rawMessage',

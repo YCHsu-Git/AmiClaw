@@ -12,6 +12,14 @@ import type { IToolProvider, ToolExecutionContext } from './IToolProvider';
 
 const TOOLS = new Set(['lint_fix','run_tests','generate_docs','refactor_suggest','organize_photos','db_query','agent_run_tool','usage_analysis','shadow_test']);
 
+/** 這些字元放進 shell 指令字串（即使在雙引號內）都可能被 shell 解讀；含這些字元的參數一律拒絕。 */
+const UNSAFE_SHELL_ARG = /["`$%&|<>;\r\n]/;
+function unsafeArgError(label: string, value: string): string | null {
+  return UNSAFE_SHELL_ARG.test(value)
+    ? `❌ 參數 ${label} 含有不允許的字元（雙引號 反引號 $ % & | < > ; 或換行）: ${value.slice(0, 80)}`
+    : null;
+}
+
 export class DevToolsProvider implements IToolProvider {
   readonly tools: ReadonlySet<string> = TOOLS;
 
@@ -34,6 +42,7 @@ export class DevToolsProvider implements IToolProvider {
   private async _lintFix(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<string> {
     const fixPath = ctx.resolvePath((args.path as string) || '.');
     const tool = (args.tool as string) || 'both';
+    const badPath = unsafeArgError('path', fixPath); if (badPath) return badPath;
     if (!await ctx.requestPermission('run', `程式碼格式化: ${fixPath} (${tool})`, 'lint_fix')) return '使用者已拒絕程式碼格式化操作';
     const cwd = ctx.folders[0]?.uri.fsPath ?? process.cwd();
     const run = (cmd: string) => new Promise<string>(res => {
@@ -48,6 +57,7 @@ export class DevToolsProvider implements IToolProvider {
   // ── run_tests ─────────────────────────────────────────────────────────────────
   private async _runTests(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<string> {
     const filter = (args.filter as string) || '';
+    const badFilter = unsafeArgError('filter', filter); if (badFilter) return badFilter;
     const dir = (args.path as string) ? ctx.resolvePath(args.path as string) : (ctx.folders[0]?.uri.fsPath ?? process.cwd());
     if (!await ctx.requestPermission('run', `執行測試${filter?': '+filter:''}`, 'run_tests')) return '使用者已拒絕執行測試';
     let runner = 'npx jest --passWithNoTests';
@@ -69,6 +79,7 @@ export class DevToolsProvider implements IToolProvider {
     const docPath = (args.path as string) ? ctx.resolvePath(args.path as string) : (ctx.folders[0]?.uri.fsPath ?? process.cwd());
     const tool = (args.tool as string) || 'auto'; const output = (args.output as string) || 'docs';
     const cwd = ctx.folders[0]?.uri.fsPath ?? process.cwd();
+    const badDoc = unsafeArgError('path', docPath) ?? unsafeArgError('output', output); if (badDoc) return badDoc;
     if (!await ctx.requestPermission('run', `產生 API 文件: ${docPath} (${tool})`, 'generate_docs')) return '使用者已拒絕文件產生操作';
     let actualTool = tool;
     if (actualTool === 'auto') {
@@ -89,6 +100,7 @@ export class DevToolsProvider implements IToolProvider {
   private async _refactorSuggest(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<string> {
     const filePath = ctx.resolvePath(args.path as string);
     const focus = (args.focus as string) || 'all';
+    const badFile = unsafeArgError('path', filePath); if (badFile) return badFile;
     if (!await ctx.requestPermission('read', `讀取並分析: ${filePath}`, 'refactor_suggest')) return '使用者已拒絕程式碼分析';
     let content: string;
     try { const s = fs.statSync(filePath); if (s.size > 500*1024) return '檔案超過 500KB，無法一次分析'; content = fs.readFileSync(filePath,'utf-8'); }
@@ -111,7 +123,11 @@ export class DevToolsProvider implements IToolProvider {
     const dbPath = ctx.resolvePath(args.db_path as string);
     const query = (args.query as string || '').trim(); if (!query) return '請提供 query 參數';
     const params = args.params ? JSON.stringify(args.params) : '[]';
-    if (/^\s*(INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|ATTACH|DETACH)/i.test(query)) {
+    // 以「唯讀白名單」判斷：只有明確以 SELECT / EXPLAIN 開頭（略過註解與空白）才免核准；
+    // 其餘（含 REPLACE / VACUUM / PRAGMA / WITH…DELETE / 以註解開頭的語句）一律需要核准
+    const stripped = query.replace(/^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)+/, '');
+    const isReadOnly = /^(SELECT|EXPLAIN)\b/i.test(stripped) && !/;\s*\S/.test(stripped.replace(/;\s*$/, ''));
+    if (!isReadOnly) {
       if (!await ctx.requestPermission('run', `SQLite 寫入: ${query.slice(0,80)}`, 'db_query')) return '使用者已拒絕資料庫寫入操作';
     }
     const pyCode = `import sqlite3, json, sys\ndb_path = ${JSON.stringify(dbPath)}\nquery = ${JSON.stringify(query)}\nparams = json.loads(${JSON.stringify(params)})\ntry:\n    conn = sqlite3.connect(db_path)\n    conn.row_factory = sqlite3.Row\n    cur = conn.cursor()\n    cur.execute(query, params)\n    if cur.description:\n        cols = [d[0] for d in cur.description]\n        rows = [list(r) for r in cur.fetchmany(200)]\n        col_widths = [max(len(str(c)), max((len(str(r[i])) for r in rows), default=0)) for i, c in enumerate(cols)]\n        sep = '+' + '+'.join('-'*(w+2) for w in col_widths) + '+'\n        header = '|' + '|'.join(f' {c:<{w}} ' for c, w in zip(cols, col_widths)) + '|'\n        print(sep); print(header); print(sep)\n        for row in rows: print('|' + '|'.join(f' {str(v):<{w}} ' for v, w in zip(row, col_widths)) + '|')\n        print(sep)\n        print(f'({len(rows)} rows)')\n    else:\n        conn.commit()\n        print(f'OK, affected rows: {cur.rowcount}')\n    conn.close()\nexcept Exception as e:\n    print(f'Error: {e}', file=sys.stderr)\n`;

@@ -62,12 +62,7 @@ export class ProcessProvider implements IToolProvider {
     }
     const termWsRoot = (vscode.workspace.workspaceFolders ?? [])[0]?.uri.fsPath ?? process.cwd();
     const shell = resolveCommandShell(cmd);
-    const terminals = vscode.window.terminals;
-    const terminal  = terminals.length > 0
-      ? terminals[terminals.length - 1]
-      : vscode.window.createTerminal({ name: 'Agent', shellPath: typeof shell.execShell === 'string' ? shell.execShell : undefined });
-    terminal.show(true);
-    terminal.sendText(cmd);
+    // 只執行一次：不再 terminal.sendText(cmd)（先前 sendText 與 exec 各跑一次，指令會被執行兩遍）
     return new Promise<string>(resolve => {
       exec(cmd, { cwd, timeout: 120_000, shell: shell.execShell as unknown as string, maxBuffer: 4 * 1024 * 1024 }, (_err, stdout, stderr) => {
         const out = (stdout || '') + (stderr ? `\n[stderr]\n${stderr}` : '');
@@ -90,9 +85,10 @@ export class ProcessProvider implements IToolProvider {
       exec(cmd, { cwd, timeout: 30000, shell: shell.execShell as unknown as string, maxBuffer: 4 * 1024 * 1024 }, (_err, stdout, stderr) => {
         // When exec times out (killed=true) auto-background instead of returning truncated output
         if (_err?.killed) {
-          const result = _spawnTask(cmd, `auto-bg: ${cmd.slice(0, 120)}`, cwd, wsRoot, shell);
-          const info   = JSON.parse(result) as { taskId: string; outputPath: string };
-          resolve(`⏱️ 命令執行超過 30 秒，已自動背景化。\ntaskId: ${info.taskId}\n輸出路徑: ${info.outputPath}\n使用 bg_task_wait(task_id="${info.taskId}") 等待完成，或 bg_task_status 查看進度。`);
+          // 先前這裡會把「同一個指令」再用背景任務重跑一次：已被終止的那一次若有副作用（寫檔 / 安裝 / git 操作），就會被執行兩遍。
+          // 改為明確告知：此次已被終止，長時間指令請從一開始就用 run_in_background。
+          const partial = ((stdout || '') + (stderr ? `\n[stderr]\n${stderr}` : '')).trim().slice(0, 2000);
+          resolve(`⏱️ 命令執行超過 30 秒，已被終止（不會自動重跑，以免副作用被重複執行）。若是長時間指令，請改用 run_in_background 並以 bg_task_wait / bg_task_status 追蹤。${partial ? `\n\n[已取得的部分輸出]\n${partial}` : ''}`);
           return;
         }
         const out = (stdout || '') + (stderr ? `\n[stderr]\n${stderr}` : '');
@@ -104,17 +100,16 @@ export class ProcessProvider implements IToolProvider {
   private async _python(args: Record<string, unknown>, wsRoot: string, ctx: ToolExecutionContext): Promise<string> {
     const pyCode = (args.code as string || '').trim();
     if (!pyCode) return '請提供 code 參數';
-    const isDestructive = /os\.remove|os\.rmdir|shutil\.rmtree|shutil\.move|open\s*\(.*['"]w['"]|open\s*\(.*['"]a['"]|Path.*\.unlink|Path.*\.rmdir|copyfile|shutil\.copy/i.test(pyCode);
     const cfg = vscode.workspace.getConfiguration('amiAiClaw');
     if (cfg.get<boolean>('sandboxUseDocker', false)) {
       const img = cfg.get<string>('sandboxDockerImage', 'ubuntu:24.04');
       return runDockerPython(pyCode, img.includes('python') ? img : 'python:3.12-slim', 35000);
     }
-    if (isDestructive) {
-      const desc = (args.description as string || pyCode.split('\n')[0]).slice(0, 120);
-      const allowed = await ctx.requestPermission('run', `Python（含檔案操作）: ${desc}`, 'run_python');
-      if (!allowed) return '使用者已拒絕執行操作';
-    }
+    // 本機 Python 等同任意程式執行（subprocess / socket / 檔案），不能靠 regex 猜測是否「具破壞性」：一律需要核准，
+    // 且核准視窗顯示實際程式碼而非模型自述的 description
+    const preview = pyCode.length > 600 ? pyCode.slice(0, 600) + '\n…（已截斷）' : pyCode;
+    const allowed = await ctx.requestPermission('run', `執行 Python:\n${preview}`, 'run_python');
+    if (!allowed) return '使用者已拒絕執行操作';
     const tmpFile = path.join(os.tmpdir(), `ami_ai_claw_py_${Date.now()}.py`);
     let raw = '';
     try {

@@ -100,8 +100,18 @@ export class VscodeProvider implements IToolProvider {
       return '已顯示通知';
     }
     if (action === 'run_command') {
-      await vscode.commands.executeCommand(args.command as string, ...(Array.isArray(args.args) ? args.args : []));
-      return `已執行 VS Code 指令: ${args.command}`;
+      const cmdId = String(args.command ?? '').trim();
+      if (!cmdId) return 'run_command 需要 command 參數';
+      // 這些指令等同「在終端機執行任意文字 / 任務」，繞過 run_command 的核准流程，一律禁止
+      if (/^workbench\.action\.terminal\.(send|run)/i.test(cmdId) || /^workbench\.action\.tasks\.(runTask|reRunTask)/i.test(cmdId)) {
+        return `❌ 禁止透過 vscode_action 執行 ${cmdId}（等同執行 shell 指令），請改用 run_command 工具`;
+      }
+      const cmdArgs = Array.isArray(args.args) ? args.args : [];
+      const argPreview = cmdArgs.length ? ` ${JSON.stringify(cmdArgs).slice(0, 200)}` : '';
+      const allowed = await ctx.requestPermission('run', `VS Code 指令: ${cmdId}${argPreview}`, 'vscode_action');
+      if (!allowed) return '使用者已拒絕執行 VS Code 指令';
+      await vscode.commands.executeCommand(cmdId, ...cmdArgs);
+      return `已執行 VS Code 指令: ${cmdId}`;
     }
     return `未知 vscode_action: ${action}`;
   }
