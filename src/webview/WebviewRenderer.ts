@@ -1486,8 +1486,8 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       function autoTitleFromPrompt(text) {
         var s = getActiveSession();
         if (!s || s.manualTitle) return;
-        if (!s.title || /^聊天\s*\d+$/.test(s.title)) {
-          var t = (text || '').replace(/\s+/g, ' ').trim();
+        if (!s.title || /^聊天\\s*\\d+$/.test(s.title)) {
+          var t = (text || '').replace(/\\s+/g, ' ').trim();
           if (!t) return;
           s.title = t.length > 18 ? t.slice(0, 18) + '…' : t;
           _pendingTitleInfo = { sessionId: s.id, userText: t.slice(0, 400) };
@@ -1656,7 +1656,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       _jiraChips.id = 'jiraChips';
       _jiraChips.style.cssText = 'display:none;padding:2px 6px 4px;display:flex;flex-wrap:wrap;gap:4px;';
       prompt.parentNode.insertBefore(_jiraChips, prompt);
-      var _jiraKeyRe = /\b([A-Z][A-Z0-9]*-\d+)\b/g;
+      var _jiraKeyRe = /\\b([A-Z][A-Z0-9]*-\\d+)\\b/g;
       prompt.addEventListener('input', function() {
         _jiraChips.innerHTML = '';
         var text = prompt.value;
@@ -3825,7 +3825,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         var lines = (text || '').split('\\n'), entries = [];
         for (var i = 0; i < lines.length; i++) {
           var line = lines[i].trim(); if (!line) continue;
-          var m = line.match(/^#(\S+)\s+([\s\S]*)$/);
+          var m = line.match(/^#(\\S+)\\s+([\\s\\S]*)$/);
           if (m) { entries.push({ tag: m[1], text: m[2] }); }
           else { entries.push({ tag: '', text: line }); }
         }
@@ -3901,7 +3901,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       var ltmAddBtn = document.getElementById('ltmAddBtn');
       if (ltmAddBtn) ltmAddBtn.addEventListener('click', function() {
         var tagInp = document.getElementById('ltmAddTag'); var textInp = document.getElementById('ltmAddText');
-        var tag = tagInp ? tagInp.value.trim().replace(/^#+/, '').replace(/\s+/g, '_') : '';
+        var tag = tagInp ? tagInp.value.trim().replace(/^#+/, '').replace(/\\s+/g, '_') : '';
         var text = textInp ? textInp.value.trim() : '';
         if (!text) { if (textInp) textInp.focus(); return; }
         var area = document.getElementById('ltmArea');

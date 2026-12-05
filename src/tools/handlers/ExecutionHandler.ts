@@ -63,10 +63,13 @@ export class ExecutionHandler extends ToolHandler {
         return { valid: true };
 
       case 'bg_task_status':
+        // task_id 省略 = 列出全部任務
+        return { valid: true };
+
       case 'bg_task_read':
       case 'bg_task_kill':
-        if (!args.taskId) {
-          return { valid: false, error: '缺少必要參數：taskId' };
+        if (!args.task_id) {
+          return { valid: false, error: '缺少必要參數：task_id' };
         }
         return { valid: true };
 

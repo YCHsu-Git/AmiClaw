@@ -57,7 +57,7 @@ export class FileSystemHandler extends ToolHandler {
         if (!args.path || typeof args.path !== 'string') {
           return { valid: false, error: '缺少必要參數：path' };
         }
-        if (!args.content) {
+        if (typeof args.content !== 'string') {
           return { valid: false, error: '缺少必要參數：content' };
         }
         return { valid: true };
@@ -70,8 +70,10 @@ export class FileSystemHandler extends ToolHandler {
 
       case 'copy_file':
       case 'move_file':
-        if (!args.from || typeof args.from !== 'string' || !args.to || typeof args.to !== 'string') {
-          return { valid: false, error: '缺少必要參數：from (string), to (string)' };
+      case 'rename_file':
+        // 欄位名稱須與 ToolRegistry schema 一致（src / dest）
+        if (!args.src || typeof args.src !== 'string' || !args.dest || typeof args.dest !== 'string') {
+          return { valid: false, error: '缺少必要參數：src (string), dest (string)' };
         }
         return { valid: true };
 

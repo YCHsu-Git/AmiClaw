@@ -316,19 +316,26 @@ export class WhatsAppManager {
       return;
     }
 
-    // ── /module 內建指令（優先於 Agent，白名單前處理）──────────────────────
+    // 白名單過濾：fromMe+@lid 必然是本人，直接放行；其他號碼需比對白名單
+    // （必須先於 /module 指令：該指令會改寫全域 waAgentModel 設定）
+    const pcfg = vscode.workspace.getConfiguration('amiAiClaw');
+    const allowedSenders = pcfg.get<string[]>('waAgentAllowedSenders', []);
+    const skipWhitelist = fromMe && isLidJid;
+    const senderAllowed = skipWhitelist || allowedSenders.length === 0 || allowedSenders.includes(senderPhone);
+
+    // ── /module 內建指令（優先於 Agent，僅限白名單內的發送者）────────────────
     const trimmed = text.trim();
     if (/^\/(?:module|model|llm)\b/i.test(trimmed)) {
+      if (!senderAllowed) {
+        this._cb.log(`WA incoming: ${senderPhone} 不在白名單，略過 /module 指令`);
+        return;
+      }
       await this.handleModuleCommand(trimmed, msg);
       return;
     }
     // ──────────────────────────────────────────────────────────────────────
 
-    // 白名單過濾：fromMe+@lid 必然是本人，直接放行；其他號碼需比對白名單
-    const pcfg = vscode.workspace.getConfiguration('amiAiClaw');
-    const allowedSenders = pcfg.get<string[]>('waAgentAllowedSenders', []);
-    const skipWhitelist = fromMe && isLidJid;
-    if (!skipWhitelist && allowedSenders.length > 0 && !allowedSenders.includes(senderPhone)) {
+    if (!senderAllowed) {
       this._cb.log(`WA incoming: ${senderPhone} 不在白名單，略過 Agent`);
       return;
     }

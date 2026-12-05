@@ -45,8 +45,8 @@ export class DevOpsHandler extends ToolHandler {
     switch (name) {
       case 'jira_fetch':
       case 'jira_open':
-        if (!args.key || typeof args.key !== 'string') {
-          return { valid: false, error: '缺少必要參數：key' };
+        if (!args.issue_key || typeof args.issue_key !== 'string') {
+          return { valid: false, error: '缺少必要參數：issue_key' };
         }
         return { valid: true };
 
@@ -57,14 +57,12 @@ export class DevOpsHandler extends ToolHandler {
         return { valid: true };
 
       case 'jira_create':
-        if (!args.summary || typeof args.summary !== 'string') {
-          return { valid: false, error: '缺少必要參數：summary' };
-        }
+        // summary / description 為選填預填欄位，無必要參數
         return { valid: true };
 
       case 'jira_transition':
-        if (!args.issue_key || !args.transition) {
-          return { valid: false, error: '缺少必要參數：issue_key, transition' };
+        if (!args.issue_key) {
+          return { valid: false, error: '缺少必要參數：issue_key' };
         }
         return { valid: true };
 
@@ -132,7 +130,7 @@ export class DevOpsHandler extends ToolHandler {
 
     switch (name) {
       case 'jira_fetch':
-        return `✅ 取得 Issue：${String(args.key)}`;
+        return `✅ 取得 Issue：${String(args.issue_key)}`;
       case 'jira_search':
         const matches = result.output.split('\n').length;
         return `✅ Jira 搜索完成：${matches} 個結果`;

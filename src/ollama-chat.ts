@@ -1633,10 +1633,15 @@ ${historyText}
         };
         void extractor.executeExtractMemories(historyText, { caller });
       } catch (e) { /* ignore */ }
+      if (!newLtm) {
+        // 模型沒產出任何內容：保留對話，避免「記憶沒更新、歷史卻被清空」的資料遺失
+        this._panel.webview.postMessage({ type: 'consolidateDone', ltm: currentLtm, error: '模型未產生任何記憶內容，已保留目前對話' });
+        return;
+      }
       this._chatHistory = this.createHistoryProxy([], this._activeSessionId);
       this._chatHistories[this._activeSessionId] = this._chatHistory;
       this._agentExecutor.clearSessionMessages(this._activeSessionId);
-      this._panel.webview.postMessage({ type: 'consolidateDone', ltm: newLtm || currentLtm });
+      this._panel.webview.postMessage({ type: 'consolidateDone', ltm: newLtm });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       this._panel.webview.postMessage({ type: 'consolidateDone', ltm: currentLtm, error: msg });

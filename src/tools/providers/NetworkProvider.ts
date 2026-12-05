@@ -149,11 +149,12 @@ export class NetworkProvider implements IToolProvider {
     return this._runPyScript(full, ctx.wsRoot, 120000, raw => raw.slice(0,10000)||'(無輸出)');
   }
 
-  private _runPyScript(code: string, cwd: string, timeout: number, transform: (raw:string)=>string): Promise<string> {
+  private async _runPyScript(code: string, cwd: string, timeout: number, transform: (raw:string)=>string): Promise<string> {
     const tmp = path.join(os.tmpdir(), `ami_net_py_${Date.now()}.py`);
     try {
       fs.writeFileSync(tmp, code, 'utf-8');
-      return new Promise<string>(resolve => {
+      // 必須在 try 內 await：若直接 return Promise，finally 會在子行程開檔前就把暫存檔刪掉
+      return await new Promise<string>(resolve => {
         const cmds = process.platform==='win32' ? ['py','python','python3'] : ['python3','python'];
         let tried = 0;
         const tryNext = () => {

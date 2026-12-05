@@ -20,3 +20,19 @@ tsconfig.json
 rebuild.json.template
 Dockerfile
 README.md
+
+# repo-local / runtime artifacts (keep vsix small, avoid leaking local data)
+.venv/**
+.amiclaw/**
+archive/**
+docs/**
+memory/**
+scripts/**
+_explore*
+**/__pycache__/**
+.vscode/**
+.github/**
+.research/**
+ToDo.md
+task_history.json
+memory_keeper.py

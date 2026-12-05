@@ -134,3 +134,30 @@ test('source template does not contain raw newline escapes in inline script stri
     'inline webview JS must use \\\\n / \\\\r inside the outer TypeScript template literal'
   );
 });
+
+test('source template does not lose regex escapes (\\s \\d \\w \\b \\S ...) to the outer template literal', () => {
+  const sourcePath = path.resolve(__dirname, 'WebviewRenderer.ts');
+  const source = fs.readFileSync(sourcePath, 'utf8');
+  const templateStart = source.indexOf('return `<!doctype html>');
+  const templateEnd = source.lastIndexOf('`;');
+  const template = source.slice(templateStart, templateEnd);
+  const lostEscapes = template
+    .split(/\r?\n/)
+    .map((line, index) => ({ lineNumber: index + 1, line: line.trim().slice(0, 100) }))
+    .filter(({ line }) => /(?<!\\)\\[sdwbSDWB]/.test(line));
+
+  assert.deepEqual(
+    lostEscapes,
+    [],
+    'regex escapes inside the webview script must be written as \\\\s / \\\\d / \\\\b (outer template literal eats a single backslash)'
+  );
+});
+
+test('generated inline webview script is syntactically valid JavaScript', () => {
+  const html = withConfig({}, () => getHtmlForWebview(null));
+  const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+  assert.ok(scripts.length > 0, 'should contain at least one inline script');
+  for (const code of scripts) {
+    assert.doesNotThrow(() => new Function(code), 'inline script must parse');
+  }
+});

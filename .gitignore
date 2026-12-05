@@ -8,3 +8,6 @@ CleanVeb.log
 nul
 .amiclaw/outputs/
 .amiclaw/todo-queue.json
+
+# local editor settings (contain API keys / personal endpoints)
+.vscode/settings.json

@@ -1235,6 +1235,8 @@ export class AgentExecutor {
         if (response.truncated && text.trim() && step < 8) {
           this._callbacks.log(`AgentExecutor: 偵測到截斷回覆（step=${step}），注入續寫指令`);
           this._callbacks.postToWebview({ type: 'agentStepProgress', text: '✂️ 回覆被截斷，自動續寫…' });
+          // 先保留被截斷的 assistant 內容，續寫指令才有可接續的上下文
+          this._agentMessages.push({ role: 'assistant', content: rawText });
           this._agentMessages.push({ role: 'user', content: '你的回覆被 token 上限截斷了，請從剛才的中斷處繼續輸出，不要重複已說過的內容。' });
           continue;
         }
@@ -1242,8 +1244,8 @@ export class AgentExecutor {
         // ── 拒絕/謙遜偵測：模型說「無法執行」但應直接呼叫工具時，自動注入強制指令重試 ──
         if (isRefusalResponse(text) && step < 3) {
           this._callbacks.log(`AgentExecutor: 偵測到拒絕回覆（step=${step}），注入強制工具指令`);
-          // 移除剛剛加入的錯誤 assistant 訊息（避免帶入歷史）
-          this._agentMessages.pop();
+          // 注意：此處 assistant 訊息尚未 push（見下方 tokenEstimate 之後），不可 pop()，
+          // 否則會刪掉使用者任務或上一筆 tool result。
           const toolReminder = step === 0
             ? '你剛才的回答像是在 Ask（問答）模式：給使用者建議、列出步驟，或說「你可以執行…」。這是錯誤的。'
               + '\n\n你現在在 **Agent 模式**，必須自己呼叫工具執行任務，不得指示使用者去操作。'
@@ -1263,7 +1265,6 @@ export class AgentExecutor {
         // ── 選項確認偵測：模型知道怎麼做但在等授權，自動選最佳選項繼續 ──
         if (isChoiceConfirmation(text) && step < 5) {
           this._callbacks.log(`AgentExecutor: 偵測到選項確認（step=${step}），自動授權繼續`);
-          this._agentMessages.pop();
           this._agentMessages.push({ role: 'user', content: '已授權。請自行選擇你認為最合適的選項，立即開始執行，不需再次詢問確認。' });
           continue;
         }

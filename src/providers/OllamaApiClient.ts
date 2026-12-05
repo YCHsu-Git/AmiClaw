@@ -331,7 +331,7 @@ export function ollamaChatCallStream(
               if (msgFrag) {
                 if (msgFrag.thinking) { accThinking += msgFrag.thinking; if (onThinkChunk) onThinkChunk(msgFrag.thinking); }
                 if (msgFrag.content) { accContent += msgFrag.content; if (onTextChunk) onTextChunk(msgFrag.content); }
-                if (msgFrag.tool_calls && Array.isArray(msgFrag.tool_calls) && msgFrag.tool_calls.length > 0) { finalToolCalls = msgFrag.tool_calls; }
+                if (msgFrag.tool_calls && Array.isArray(msgFrag.tool_calls) && msgFrag.tool_calls.length > 0) { finalToolCalls = (finalToolCalls ?? []).concat(msgFrag.tool_calls); }
               }
               if (json.done) {
                 if ((json.done_reason as string | undefined) === 'length') wasTruncated = true;
