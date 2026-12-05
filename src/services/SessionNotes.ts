@@ -20,21 +20,23 @@ import type { CarryoverState } from '../chat/AgentCarryover';
 // 路徑解析
 // ─────────────────────────────────────────────
 
-function getSessionNotesPath(): string {
+/**
+ * 筆記檔路徑：
+ * - 根目錄固定用第一個 workspace folder（不再依「目前聚焦的編輯器」切換：multi-root 下聚焦不同檔案會讀寫到不同資料夾，
+ *   使筆記時有時無）。
+ * - 以 session 分檔：不同對話各自一份，新對話不會被上一個任務的筆記誤導。'default' session 維持舊檔名以相容既有資料。
+ */
+function getSessionNotesPath(sessionId?: string): string {
   const folders = vscode.workspace.workspaceFolders ?? [];
-  const active = vscode.window.activeTextEditor?.document.uri;
-  let root: string | undefined;
-  if (active) {
-    const wf = vscode.workspace.getWorkspaceFolder(active);
-    if (wf) root = wf.uri.fsPath;
-  }
-  if (!root && folders.length > 0) root = folders[0].uri.fsPath;
+  const root = folders.length > 0 ? folders[0].uri.fsPath : undefined;
+  const safeId = (sessionId ?? '').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
+  const fileName = safeId && safeId !== 'default' ? `session-notes-${safeId}.md` : 'session-notes.md';
 
-  if (root) return path.join(root, '.amiclaw', 'memory', 'session-notes.md');
+  if (root) return path.join(root, '.amiclaw', 'memory', fileName);
 
   // fallback to ~/.amiclaw/global/memory/
   const homeDir = process.env['HOME'] || process.env['USERPROFILE'] || '.';
-  return path.join(homeDir, '.amiclaw', 'global', 'memory', 'session-notes.md');
+  return path.join(homeDir, '.amiclaw', 'global', 'memory', fileName);
 }
 
 // ─────────────────────────────────────────────
@@ -44,8 +46,8 @@ function getSessionNotesPath(): string {
 /**
  * 讀取 session-notes.md；檔案不存在時回傳空字串。
  */
-export async function loadSessionNotes(): Promise<string> {
-  const p = getSessionNotesPath();
+export async function loadSessionNotes(sessionId?: string): Promise<string> {
+  const p = getSessionNotesPath(sessionId);
   try {
     return await fs.readFile(p, 'utf8');
   } catch {
@@ -56,21 +58,47 @@ export async function loadSessionNotes(): Promise<string> {
 /**
  * 寫入 session-notes.md（自動建立父目錄）。
  */
-export async function saveSessionNotes(content: string): Promise<void> {
-  const p = getSessionNotesPath();
+export async function saveSessionNotes(content: string, sessionId?: string): Promise<void> {
+  const p = getSessionNotesPath(sessionId);
   try {
     await fs.mkdir(path.dirname(p), { recursive: true });
     await fs.writeFile(p, content, 'utf8');
-  } catch {
-    // 非致命：記憶體寫入失敗不中斷主流程
+  } catch (e) {
+    // 非致命：不中斷主流程，但要留下紀錄（先前是靜默吞掉，筆記一直沒寫成功也沒人知道）
+    console.warn('[SessionNotes] 寫入失敗：', p, e instanceof Error ? e.message : String(e));
   }
 }
 
 /**
  * 清除 session-notes.md（新任務開始時呼叫）。
  */
-export async function clearSessionNotes(): Promise<void> {
-  await saveSessionNotes('');
+export async function clearSessionNotes(sessionId?: string): Promise<void> {
+  await saveSessionNotes('', sessionId);
+}
+
+// ─────────────────────────────────────────────
+// LLM 背景摘要區段：與結構化筆記共存於同一檔，兩個寫入者互不覆蓋
+// ─────────────────────────────────────────────
+
+const LLM_SECTION_HEADER = '## LLM 背景摘要';
+const LLM_SECTION_MARK = `\n${LLM_SECTION_HEADER}\n`;
+
+/** 取出筆記中的 LLM 背景摘要區段內容（不含標題）；沒有則回傳空字串 */
+export function extractLlmSection(notes: string): string {
+  const i = notes.indexOf(LLM_SECTION_MARK);
+  return i < 0 ? '' : notes.slice(i + LLM_SECTION_MARK.length).trim();
+}
+
+/** 取出「不含 LLM 背景摘要」的結構化筆記部分 */
+export function stripLlmSection(notes: string): string {
+  const i = notes.indexOf(LLM_SECTION_MARK);
+  return (i < 0 ? notes : notes.slice(0, i)).trimEnd();
+}
+
+/** 以新的 LLM 摘要取代（或附加）LLM 背景摘要區段，結構化部分原樣保留 */
+export function withLlmSection(notes: string, llmText: string): string {
+  const base = stripLlmSection(notes) || '# Session Notes';
+  return `${base}\n${LLM_SECTION_MARK}${llmText.trim()}\n`;
 }
 
 // ─────────────────────────────────────────────
@@ -99,11 +127,13 @@ export function buildSessionNotes(ctx: SessionNotesContext, existing: string): s
 
   // ── 解析既有筆記中的 Errors 區段（保留歷史） ──
   const existingErrorsMatch = existing.match(/## Errors & Fixes\n([\s\S]*?)(?=\n## |\n# |$)/);
-  const existingErrors = existingErrorsMatch ? existingErrorsMatch[1].trim() : '';
+  // 排除「_（無）_」佔位字串，避免它被當成內容累積
+  const existingErrors = existingErrorsMatch ? existingErrorsMatch[1].trim().replace(/^_（無）_$/, '') : '';
 
-  // ── 組裝新 Errors 區段 ──
-  const newErrors = (ctx.recentErrors ?? []).map(e => `- ${e.slice(0, 200)}`).join('\n');
-  const errorsSection = [existingErrors, newErrors].filter(Boolean).join('\n');
+  // ── 組裝新 Errors 區段：去重並只保留最近 15 筆（先前無上限且不去重，同一個錯誤每次更新都會再追加一次）──
+  const newErrors = (ctx.recentErrors ?? []).map(e => `- ${e.slice(0, 200)}`);
+  const errorLines = [...existingErrors.split('\n'), ...newErrors].map(l => l.trim()).filter(Boolean);
+  const errorsSection = [...new Set(errorLines)].slice(-15).join('\n');
 
   // ── Current State：結合目標 + 最近 worklog ──
   const pendingLine = c.taskGoal ? `**當前目標：** ${c.taskGoal}` : '';
@@ -141,7 +171,9 @@ export function buildSessionNotes(ctx: SessionNotesContext, existing: string): s
     errorsSection || '_（無）_',
   ].join('\n');
 
-  return notes;
+  // 保留既有的 LLM 背景摘要區段（由 AgentExecutor 的背景更新寫入），結構化筆記更新時不可把它洗掉
+  const llm = extractLlmSection(existing);
+  return llm ? withLlmSection(notes, llm) : notes;
 }
 
 // ─────────────────────────────────────────────

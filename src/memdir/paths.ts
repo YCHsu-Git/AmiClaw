@@ -19,15 +19,9 @@ export function getWorkspaceMemoryDir(): string | null {
   const folders = vscode.workspace.workspaceFolders ?? [];
   if (folders.length === 0) return null;
 
-  // Prefer workspace folder that corresponds to active editor (multi-root friendly)
-  const active = vscode.window.activeTextEditor?.document.uri;
-  let chosenRoot: string | undefined;
-  if (active) {
-    const wf = vscode.workspace.getWorkspaceFolder(active);
-    if (wf) chosenRoot = wf.uri.fsPath;
-  }
-  // fallback to workspaceFolders[0]
-  if (!chosenRoot) chosenRoot = folders[0].uri.fsPath;
+  // 固定使用第一個 workspace folder：先前會依「目前聚焦的編輯器」所屬資料夾切換，
+  // multi-root 下使用者點到不同資料夾的檔案，記憶 / 任務紀錄 / 筆記就會跳到另一個目錄而「憑空消失」。
+  const chosenRoot = folders[0].uri.fsPath;
   if (!chosenRoot) return null;
 
   // prefer a workspace-local memory directory under the chosen workspace root

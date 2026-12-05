@@ -20,11 +20,18 @@ export function filterSensitiveInfo(text: string): string {
 
 // ── Token estimation ──────────────────────────────────────────────────────────
 
+/**
+ * 粗估 token 數（不做真正的 tokenizer）。係數取偏保守（寧可高估）：
+ * - ASCII（程式碼 / JSON / 英文）約 3 字元 / token → 0.34
+ * - CJK 與全形符號 約 1.5 token / 字（Llama / Qwen 系列 tokenizer 常見值）
+ * - 其餘（拉丁擴充、符號、箱線字元…）取 0.6
+ * 舊版 ASCII 0.25、CJK 1 會低估 30–100%，造成「估算還沒到門檻、實際早已超出 num_ctx」。
+ */
 export function estimateTokens(text: string): number {
   let count = 0;
   for (const ch of text) {
     const code = ch.codePointAt(0) ?? 0;
-    count += code > 0x2E7F ? 1 : 0.25;
+    count += code <= 0x7F ? 0.34 : code > 0x2E7F ? 1.5 : 0.6;
   }
   return Math.ceil(count);
 }

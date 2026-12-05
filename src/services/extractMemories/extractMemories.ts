@@ -135,7 +135,8 @@ export async function executeExtractMemories(
   extractionInProgress = true;
   try {
     const dir = await memdir.ensureMemoryDirExists();
-    const source = shortTermText.slice(0, MAX_SOURCE_CHARS);
+    // 取「最新」的對話：記憶價值集中在近期內容；舊版取前 20000 字元，長對話時最近的內容反而被截掉
+    const source = shortTermText.length > MAX_SOURCE_CHARS ? shortTermText.slice(-MAX_SOURCE_CHARS) : shortTermText;
 
     if (!options.caller) {
       // Fallback：無 LLM 時直接寫快照（向後相容舊行為）
@@ -225,13 +226,20 @@ export async function executeExtractMemories(
 // ============================================================================
 
 function sanitizeSlug(s: string): string {
-  return s
+  // Unicode 感知：保留各語系文字與數字（含中文）。舊版用 \w 會把整個中文標題清成空字串，
+  // 該筆記憶就被 `if (!safeSlug) continue` 靜默跳過——中文使用者的記憶幾乎全部寫不進去。
+  const slug = s
     .toLowerCase()
-    .replace(/[^\w\- ]+/g, '')
+    .replace(/[^\p{L}\p{N}\- ]+/gu, '')
     .trim()
     .replace(/\s+/g, '-')
     .replace(/-+/g, '-')
     .slice(0, 80);
+  if (slug) return slug;
+  // 全是符號 / 空白：以內容雜湊當檔名，仍然保留這筆記憶
+  let h = 0;
+  for (const ch of s) { h = (h * 31 + (ch.codePointAt(0) ?? 0)) >>> 0; }
+  return `memory-${h.toString(36)}`;
 }
 
 async function fileExists(p: string): Promise<boolean> {
@@ -246,7 +254,8 @@ async function updateMemoryIndex(
     const existingLines = existingIndex.split('\n');
     const seen = new Set<string>();
     for (const line of existingLines) {
-      const m = line.match(/\[.*?\]\(([\w\-.]+)\)/);
+      // 檔名可能含中文，不能只比對 [\w\-.]
+      const m = line.match(/\[[^\]]*\]\(([^)\s]+\.md)\)/);
       if (m) seen.add(m[1]);
     }
 
@@ -269,7 +278,12 @@ async function updateMemoryIndex(
 
     const lines = combined.split('\n');
     if (lines.length > MAX_INDEX_LINES) {
-      combined = lines.slice(0, MAX_INDEX_LINES).join('\n') + '\n';
+      // 超過上限時保留標題並丟棄「最舊」的項目（索引是 append-only，舊的在前）。
+      // 舊版 slice(0, MAX) 丟掉的是最後面——也就是剛剛才寫入的新記憶。
+      const head = lines.slice(0, 2);
+      const tail = lines.slice(-(MAX_INDEX_LINES - head.length));
+      combined = [...head, ...tail].join('\n');
+      if (!combined.endsWith('\n')) combined += '\n';
     }
     await memdir.saveMemoryIndex(combined);
     return true;
