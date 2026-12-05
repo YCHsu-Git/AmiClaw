@@ -16,6 +16,7 @@ import {
   saveSessionNotes,
   shouldUpdateNotes,
 } from '../services/SessionNotes';
+import { appendTaskRecord, loadTaskHistory, formatTaskHistoryForPrompt } from '../services/TaskHistory';
 
 export interface AgentExecutorChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
@@ -103,6 +104,7 @@ const COMPACTABLE_TOOLS = new Set<string>([
   ...DEFAULT_COMPACTABLE_TOOLS,
 ]);
 const MC_CLEARED = '[舊工具結果已清除]';
+const MODE_REMINDER_PREFIX = '【模式提醒】';
 
 export class AgentExecutor {
   private _agentMessagesBySession: Record<string, AgentExecutorChatMessage[]> = { default: [] };
@@ -360,6 +362,7 @@ export class AgentExecutor {
       for (let step = 0; step < MAX_STEPS && !this._agentCancel; step++) {
         this._setExpectedProgress(`協調器執行中 (${step + 1}/${MAX_STEPS})…`, this._estimateAgentProgress(step, this._agentQueue.length));
         this._callbacks.postToWebview({ type: 'streamStart', thinking: true });
+        this._postContextPercent(coordinatorMessages);
 
         let response: AgentExecutorChatMessage;
         try {
@@ -513,22 +516,34 @@ export class AgentExecutor {
 
     for (let step = 0; step < MAX_WORKER_STEPS && !this._agentCancel && !workerDone; step++) {
       let response: AgentExecutorChatMessage;
+      this._postContextPercent(workerMessages);
+      // 單次模型呼叫 300s 上限：任何 provider 卡住時 Worker 以 error 結束，不會永遠停在 ⏳
+      const WORKER_CALL_TIMEOUT_MS = 300_000;
+      let _workerTimeoutHandle: ReturnType<typeof setTimeout> | undefined;
       try {
-        if (model.startsWith('copilot::')) {
-          response = await this._services.copilotChatCallWithCts(model.slice('copilot::'.length), workerMessages, activeLlmTools);
-        } else if (model.startsWith('openai::')) {
-          response = await this._services.openaiCompatChatCallStream(
-            baseUrl, model.slice('openai::'.length), workerMessages, activeLlmTools,
-            (c) => this._callbacks.postToWebview({ type: 'assistantChunk', chunk: c }),
+        const callPromise: Promise<AgentExecutorChatMessage> = model.startsWith('copilot::')
+          ? this._services.copilotChatCallWithCts(model.slice('copilot::'.length), workerMessages, activeLlmTools)
+          : model.startsWith('openai::')
+            ? this._services.openaiCompatChatCallStream(
+                baseUrl, model.slice('openai::'.length), workerMessages, activeLlmTools,
+                (c) => this._callbacks.postToWebview({ type: 'assistantChunk', chunk: c }),
+              )
+            : this._services.ollamaChatCallStream(
+                baseUrl, model, workerMessages, activeLlmTools,
+                undefined, (c) => this._callbacks.postToWebview({ type: 'assistantChunk', chunk: c }),
+              );
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          _workerTimeoutHandle = setTimeout(
+            () => reject(new Error(`模型呼叫逾時 (>${WORKER_CALL_TIMEOUT_MS / 1000}s)`)),
+            WORKER_CALL_TIMEOUT_MS,
           );
-        } else {
-          response = await this._services.ollamaChatCallStream(
-            baseUrl, model, workerMessages, activeLlmTools,
-            undefined, (c) => this._callbacks.postToWebview({ type: 'assistantChunk', chunk: c }),
-          );
-        }
+        });
+        callPromise.catch(() => { /* 逾時後的遲到 rejection 不處理 */ });
+        response = await Promise.race([callPromise, timeoutPromise]);
       } catch (err) {
         return { text: `Worker 錯誤：${err instanceof Error ? err.message : String(err)}`, status: 'error' };
+      } finally {
+        clearTimeout(_workerTimeoutHandle);
       }
 
       workerMessages.push({ role: 'assistant', content: response.content ?? null, tool_calls: response.tool_calls });
@@ -700,6 +715,7 @@ export class AgentExecutor {
       this._agentMessagesBySession[sessionId] = [];
     }
     this._agentMessages = this._agentMessagesBySession[sessionId];
+    this._postContextPercent();
   }
 
   public setAgentMessagesForSession(sessionId: string, messages: AgentExecutorChatMessage[]): void {
@@ -722,6 +738,9 @@ export class AgentExecutor {
     this._sessionNotesCache = '';
     this._notesQueue = []; // 清除未執行的筆記更新，避免寫入已清除 session 的舊資料
     this._carryover.reset();
+    if (this._callbacks.getActiveSessionId() === sessionId) {
+      this._postContextPercent();
+    }
   }
 
   public initSessionMessages(sessionId: string): void {
@@ -890,8 +909,9 @@ export class AgentExecutor {
         this._sessionNotesCache = sessionNotes;
         this._callbacks.log(`[SessionNotes] 注入上次筆記（${sessionNotes.length} bytes）`);
       }
-      // 記錄本次任務描述（第一條 user 訊息，用於筆記 Task 區段）
-      this._sessionTaskDescription = userPrompt.slice(0, 400);
+      // 先前任務紀錄：讓新聊天知道此工作區最近做過哪些任務
+      let recentTasks = '';
+      try { recentTasks = formatTaskHistoryForPrompt(await loadTaskHistory()); } catch { /* 非致命 */ }
       const permissionMode: PermissionMode = cfg.get<boolean>('agentAutoApproveWrite', false)
         ? 'yolo'
         : isAutoPilotActive() ? 'autopilot' : 'manual';
@@ -906,10 +926,27 @@ export class AgentExecutor {
           longTermMemory: ltm,
           projectRules: projectRules || undefined,
           sessionNotes: sessionNotes || undefined,
+          recentTasks: recentTasks || undefined,
           permissionMode,
         }),
       });
+    } else {
+      // 後續回合：原始 system prompt 已被推入 context 很久，弱模型（如 Qwen3 小參數量）容易因注意力衰減
+      // 誤以為自己切回 Ask / 唯讀模式。每個新回合補一句簡短提醒（recency bias），並先移除舊提醒避免逐回合累積。
+      for (let i = this._agentMessages.length - 1; i >= 0; i--) {
+        const m = this._agentMessages[i];
+        if (m.role === 'system' && typeof m.content === 'string' && m.content.startsWith(MODE_REMINDER_PREFIX)) { this._agentMessages.splice(i, 1); }
+      }
+      this._agentMessages.push({
+        role: 'system',
+        content: MODE_REMINDER_PREFIX + '你目前仍處於 AGENT 執行模式，不是 Ask / 唯讀模式，也沒有人要求你切換模式。請直接呼叫工具完成任務，不得以「模式限制」為由拒絕、詢問是否可以執行、或把步驟教給使用者自己做。',
+      });
     }
+
+    // 每個回合都更新任務描述 / 當前目標（筆記 Task、Current State 與壓縮快照用）；
+    // 先前只在新聊天第一回合記錄，後續任務的筆記仍指向第一個任務，且 taskGoal 從未被設定。
+    this._sessionTaskDescription = userPrompt.slice(0, 400);
+    this._carryover.setTaskGoal(userPrompt.replace(/\s+/g, ' ').trim().slice(0, 200));
 
     const expandedPrompt = this._callbacks.expandFileMentions
       ? await this._callbacks.expandFileMentions(userPrompt)
@@ -926,6 +963,9 @@ export class AgentExecutor {
     }
 
     let _waLastFinalText = ''; // tracks last agent answer for auto WA reply
+    let _agentFailed = false;
+    let _lastFinalAnswer = '';
+    const _toolCallsAtStart = this._sessionToolCallCount;
     try {
       this._shadowInterventions = 0;
         this._shadowJustInjected = false;
@@ -1256,6 +1296,7 @@ export class AgentExecutor {
 
         // ── 影子督促人格（Monitor）：事件驅動，僅在主人格產出最終答案時喚醒 ──
         const finalText = (text || rawText).trim();
+        if (finalText) { _lastFinalAnswer = finalText; }
         const shadowEnabled = vscode.workspace.getConfiguration('amiAiClaw').get<boolean>('agentShadowSupervisor', true);
         // Ollama 免費不考慮成本，想審就審；收費模型才用 cost gate
         // Root Cause Fix: 有未結案待辦就強制審查，不管回覆長短
@@ -1340,9 +1381,24 @@ export class AgentExecutor {
         break;
       }
     } catch (error) {
+      _agentFailed = true;
       this._callbacks.postToWebview({ type: 'error', text: 'Agent 錯誤：' + (error instanceof Error ? error.message : String(error)) });
     } finally {
       this._callbacks.trackLatency(model, Date.now() - agentStart);
+      // 先前任務紀錄：每個 Agent 任務（完成 / 中止 / 失敗）留下一筆精簡紀錄
+      if (recordToShortTerm) {
+        const toolCalls = this._sessionToolCallCount - _toolCallsAtStart;
+        if (toolCalls > 0 || _lastFinalAnswer) {
+          void appendTaskRecord({
+            task: userPrompt,
+            status: _agentFailed ? 'error' : this._agentCancel ? 'cancelled' : 'completed',
+            summary: _lastFinalAnswer.replace(/<think>[\s\S]*?<\/think>/g, ''),
+            toolCalls,
+            keyFiles: this._carryover.getState().activeArtifacts,
+            model,
+          });
+        }
+      }
       // Session Notes：任務完成時強制儲存一次（確保最終狀態持久化）
       if (this._sessionToolCallCount > 0) {
         const notes = buildSessionNotes(
@@ -1665,13 +1721,20 @@ export class AgentExecutor {
   // ─────────────────────────────────────────────────────────────────────────
   // Context 百分比（通知 webview 更新進度條）
   // ─────────────────────────────────────────────────────────────────────────
-  private _postContextPercent(): void {
+  private _postContextPercent(messages: AgentExecutorChatMessage[] = this._agentMessages): void {
     const cfg = vscode.workspace.getConfiguration('amiAiClaw');
     const cfgThreshold = cfg.get<number>('autoSummarizeThreshold', 8000);
-    const threshold = this._modelContextLength > 0 ? this._modelContextLength : cfgThreshold;
-    const tokens = Math.ceil(this._services.estimateTokens(this._agentMessages.map(m => messageTokenText(m)).join('')));
+    // 門檻需與 autoSummarizeHistory 一致（45% of window），否則進度條分母是整個 context window，
+    // 一般對話量相對之下永遠顯示 0%，看起來像是壞掉。
+    const threshold = this._modelContextLength > 0 ? Math.floor(this._modelContextLength * 0.45) : cfgThreshold;
+    const tokens = Math.ceil(this._services.estimateTokens(messages.map(m => messageTokenText(m)).join('')));
     const pct = Math.round(tokens / threshold * 100);
     this._callbacks.postToWebview({ type: 'contextPercent', tokens, pct, threshold });
+  }
+
+  /** 供外部（如切換聊天 session）主動要求刷新 context 百分比列，避免顯示停留在舊 session 的數值。 */
+  public refreshContextPercent(): void {
+    this._postContextPercent();
   }
 
   // ─────────────────────────────────────────────────────────────────────────

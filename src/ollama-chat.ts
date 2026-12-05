@@ -532,6 +532,11 @@ export class OllamaChatPanel {
       executeAgent: (prompt, model, recordToShortTerm, waTriggered) => this._agentExecutor.handleAgent(prompt, model, recordToShortTerm, waTriggered),
       executeTool: (name, args) => this.executeTool(name, args),
       setCompareGuard: (ownDir) => this._tools.setCompareGuard(ownDir),
+      clearAgentTodos: () => this._tools.clearAgentTodos(),
+      suppressTodoAutoClear: (suppress) => this._tools.suppressAutoClearTodos(suppress),
+      addSystemTodo: (text, parentId) => this._tools.addSystemTodo(text, parentId),
+      markTodoDone: (id) => this._tools.markTodoDone(id),
+      setDefaultTodoParent: (parentId) => this._tools.setDefaultTodoParent(parentId),
       getSystemContent: (includeAtlassian = true) => this._queryEngine.buildSystemContent(includeAtlassian),
       trackUsage: (model, tokens, multiplier, toolCall) => this.trackUsage(model, tokens, multiplier, toolCall),
       trackLatency: (model, ms) => this.trackLatency(model, ms),
@@ -697,6 +702,7 @@ export class OllamaChatPanel {
             break;
           case 'agentStop':
             this._agentExecutor.cancelAgent();
+            this._tools.cancelPendingAskUser();
             this._queryEngine.cancelSend();
             break;
           case 'autoApproveWrite': {
@@ -714,8 +720,14 @@ export class OllamaChatPanel {
           case 'thinkLevel': {
             const raw = String(message.level ?? 'medium');
             const level: ThinkingLevel = (raw === 'off' || raw === 'low' || raw === 'medium' || raw === 'high' || raw === 'max') ? raw : 'medium';
-            await vscode.workspace.getConfiguration('amiAiClaw').update('thinkingLevel', level, vscode.ConfigurationTarget.Workspace);
-            this._panel.webview.postMessage({ type: 'thinkLevelState', level });
+            const target = vscode.workspace.workspaceFolders?.length ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
+            try {
+              await vscode.workspace.getConfiguration('amiAiClaw').update('thinkingLevel', level, target);
+            } catch (e) {
+              vscode.window.showWarningMessage('無法儲存思考等級：' + (e instanceof Error ? e.message : String(e)));
+            }
+            // 以實際生效的設定值回報 UI，避免顯示與後端不一致
+            this._panel.webview.postMessage({ type: 'thinkLevelState', level: getCurrentThinkingLevel() });
             break;
           }
           case 'contextDepth': {
@@ -819,6 +831,10 @@ export class OllamaChatPanel {
             }
             break;
           }
+          case 'askUserResponse': {
+            this._tools.resolveAskUser(String(message.id ?? ''), String(message.answer ?? ''));
+            break;
+          }
           case 'fetchTeamModels':
             await this.fetchTeamModels();
             break;
@@ -840,6 +856,17 @@ export class OllamaChatPanel {
                   `- **Context Depth**: ${vscode.workspace.getConfiguration('amiAiClaw').get<string>('contextDepth', 'file')}`,
                 ];
                 this._panel.webview.postMessage({ type: 'assistant', text: lines.join('\n') });
+                break;
+              }
+              case 'tasks': {
+                const { loadTaskHistory, formatTaskHistoryForDisplay } = await import('./services/TaskHistory');
+                this._panel.webview.postMessage({ type: 'assistant', text: `## 🗂️ 先前任務紀錄\n\n${formatTaskHistoryForDisplay(await loadTaskHistory())}` });
+                break;
+              }
+              case 'tasks clear': {
+                const { clearTaskHistory } = await import('./services/TaskHistory');
+                await clearTaskHistory();
+                this._panel.webview.postMessage({ type: 'assistant', text: '🗑️ 已清除先前任務紀錄。' });
                 break;
               }
               case 'tools':
@@ -1500,6 +1527,24 @@ export class OllamaChatPanel {
           });
         }
       } catch { /* server not reachable */ }
+    }
+    // OpenAI Compatible models — all configured endpoints
+    const openaiUrls = cfg.get<string[]>('openaiUrls') ?? [];
+    const openaiApiKey = cfg.get<string>('openaiCompatApiKey', '');
+    for (const url of openaiUrls) {
+      try {
+        const models = await fetchOpenAiCompatModels(url, openaiApiKey);
+        for (const model of models) {
+          const sep = model.indexOf('||');
+          const cleanLabel = sep !== -1 ? model.slice(sep + 2) : model.replace(/^openai::/, '');
+          teamModels.push({
+            id: model,
+            label: cleanLabel,
+            provider: 'openai',
+            providerLabel: 'OpenAI Compatible',
+          });
+        }
+      } catch { /* endpoint not reachable */ }
     }
     // GitHub Copilot models（自動偵測：未安裝／未登入時回傳空陣列）
     for (const m of await discoverCopilotModels()) {

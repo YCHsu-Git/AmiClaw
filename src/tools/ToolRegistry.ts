@@ -18,7 +18,7 @@ const CORE_TOOL_NAMES = new Set([
   // git
   'git_status','git_diff','git_log','git_commit',
   // project management
-  'manage_todo','memory_read','memory_write',
+  'manage_todo','ask_user','memory_read','memory_write',
   'jira_fetch','jira_search','jira_open',
   // LSP (diagnostics always-on; definition/references on demand via search_tools)
   'lsp_diagnostics',
@@ -70,7 +70,8 @@ export const AGENT_TOOLS = [
   { type: 'function', function: { name: 'run_command', description: '執行 shell 命令並**同步回傳 stdout+stderr**（最多等 30 秒）。適合需要看執行結果的場合（編譯、測試、git 操作等）。系統會自動阻擋危險命令（rm -rf /、curl|bash 等）。長時間命令請用 run_terminal。', parameters: { type: 'object', properties: { command: { type: 'string', description: '要執行的命令' }, cwd: { type: 'string', description: '執行目錄（可選，預設工作區根目錄）' } }, required: ['command'] } } },
   { type: 'function', function: { name: 'fetch_url', description: '下載網頁並**自動去除 HTML 標籤**回傳純文字。適合讀取文件、API 規格、搜尋結果。需要 JavaScript 渲染的 SPA 頁面請改用 browser_navigate。', parameters: { type: 'object', properties: { url: { type: 'string', description: '完整 HTTP/HTTPS URL' } }, required: ['url'] } } },
   { type: 'function', function: { name: 'open_browser', description: '在 VS Code 內建簡易瀏覽器開啟 URL（供人工檢視，不回傳內容）。', parameters: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] } } },
-  { type: 'function', function: { name: 'manage_todo', description: '管理 Agent 的任務清單。**收到複雜任務時請先用 add 建立清單，每完成一步用 done 標記**，讓使用者可以看到進度。', parameters: { type: 'object', properties: { action: { type: 'string', enum: ['add','done','list','clear'], description: 'add=新增, done=完成, list=查看, clear=清空' }, text: { type: 'string', description: '任務內容（action=add 時必填）' }, id: { type: 'number', description: '任務 ID（action=done 時必填）' } }, required: ['action'] } } },
+  { type: 'function', function: { name: 'manage_todo', description: '管理 Agent 的任務清單，支援子任務。**收到複雜任務時請先用 add 建立清單，每完成一步用 done 標記**，讓使用者可以看到進度；子任務請在 add 時附上 parent_id。', parameters: { type: 'object', properties: { action: { type: 'string', enum: ['add','done','list','clear'], description: 'add=新增, done=完成, list=查看, clear=清空' }, text: { type: 'string', description: '任務內容（action=add 時必填）' }, id: { type: 'number', description: '任務 ID（action=done 時必填）' }, parent_id: { type: 'number', description: '父任務 ID（action=add 時可選，提供則新增為該任務的子任務）' } }, required: ['action'] } } },
+  { type: 'function', function: { name: 'ask_user', description: '向使用者提出問題並等待回答（顯示選項按鈕，也可自由輸入）。需求不明確、需要使用者在多個方案中做選擇時使用，不要用純文字提問。', parameters: { type: 'object', properties: { question: { type: 'string', description: '要問使用者的問題' }, options: { type: 'array', items: { type: 'string' }, description: '候選選項（最多 8 個，可省略）' }, allow_freeform: { type: 'boolean', description: '是否允許使用者自由輸入（預設 true）' } }, required: ['question'] } } },
   { type: 'function', function: { name: 'vscode_action', description: 'VS Code IDE 操作：開啟檔案到指定行、查詢工作區資訊、顯示通知訊息、執行 VS Code 內建指令。', parameters: { type: 'object', properties: { action: { type: 'string', enum: ['open_file','get_workspace_info','show_notification','run_command'] }, path: { type: 'string', description: 'open_file 用的路徑' }, line: { type: 'number', description: '行號（open_file）' }, message: { type: 'string', description: 'show_notification 的訊息' }, command: { type: 'string', description: 'VS Code 內建指令 ID（run_command）' }, args: { type: 'array', items: { type: 'string' }, description: '指令參數' } }, required: ['action'] } } },
   { type: 'function', function: { name: 'jira_search', description: 'JQL 搜尋 Jira Issues。適合列出待辦清單、按專案/狀態篩選。例：`assignee = currentUser() AND status != Done ORDER BY updated DESC`。', parameters: { type: 'object', properties: { jql: { type: 'string', description: 'JQL 語句（優先使用）' }, assignee: { type: 'string', description: '指派人（可選，自動組 JQL）' }, reporter: { type: 'string', description: '建立人（可選）' }, project: { type: 'string', description: '專案 Key，例如 BIOS、UOEM2（可選）' }, status: { type: 'string', description: '狀態篩選（可選）' }, text: { type: 'string', description: '全文關鍵字（可選）' }, max_results: { type: 'number', description: '最多筆數（預設 20）' } }, required: [] } } },
   { type: 'function', function: { name: 'jira_fetch', description: '**【看到 Jira Key 立刻呼叫，禁止說「我將查詢」】** 直接取得 Issue 完整詳情：Summary、Description、Status、Assignee、Priority、最近留言、附件清單。', parameters: { type: 'object', properties: { issue_key: { type: 'string', description: 'Jira Issue Key，例如 UOEM2-3476' } }, required: ['issue_key'] } } },
@@ -277,6 +278,7 @@ export function formatToolTitle(name: string, args: Record<string, unknown>): st
     case 'run_command': return `執行並捕獲輸出: ${args.command}`;
     case 'fetch_url': return `擷取網頁: ${args.url}`;
     case 'open_browser': return `開啟瀏覽器: ${args.url}`;
+    case 'ask_user': return `詢問使用者: ${args.question}`;
     case 'manage_todo': return `Todo (${args.action}${args.text ? ': ' + args.text : args.id ? ' #' + args.id : ''})`;
     case 'vscode_action': return `VS Code (${args.action}${args.path ? ': ' + args.path : args.command ? ': ' + args.command : ''})`;
     case 'jira_search': {

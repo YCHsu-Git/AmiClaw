@@ -23,7 +23,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
     <style>
       *{box-sizing:border-box}
       body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial;margin:0;padding:0;height:100vh;display:flex;flex-direction:column;background:var(--vscode-editor-background);color:var(--vscode-editor-foreground)}
-      #chat{flex:1;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px;scrollbar-width:thin;scrollbar-color:rgba(128,128,128,0.22) transparent}
+      #chat{flex:1;min-height:0;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px;scrollbar-width:thin;scrollbar-color:rgba(128,128,128,0.22) transparent}
       #chat::-webkit-scrollbar{width:4px}
       #chat::-webkit-scrollbar-track{background:transparent}
       #chat::-webkit-scrollbar-thumb{background:rgba(128,128,128,0.22);border-radius:2px}
@@ -36,8 +36,8 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       .msg.assistant{display:flex;justify-content:flex-start}
       pre{background:rgba(0,0,0,0.1);padding:10px 12px;border-radius:6px;white-space:pre-wrap;margin:6px 0;font-size:0.87em;border:1px solid rgba(128,128,128,0.12);font-family:Consolas,'Courier New',monospace}
       .bubble button{font-size:11px;padding:2px 7px;margin:3px 3px 0 0;cursor:pointer;border-radius:4px;background:rgba(128,128,128,0.15);border:1px solid rgba(128,128,128,0.25);color:inherit}
-      #bottomBar{border-top:1px solid rgba(128,128,128,0.16);background:var(--vscode-sideBar-background,var(--vscode-editor-background));padding:8px 10px;display:flex;flex-direction:column;gap:6px}
-      #topBar{display:flex;flex-direction:column;gap:6px;padding:0}
+      #bottomBar{border-top:1px solid rgba(128,128,128,0.16);background:var(--vscode-sideBar-background,var(--vscode-editor-background));padding:8px 10px;display:flex;flex-direction:column;gap:6px;max-height:20vh;overflow-y:auto;flex-shrink:0}
+      #topBar{display:flex;flex-direction:column;gap:6px;padding:8px 10px 6px;position:sticky;top:0;z-index:20;background:var(--vscode-sideBar-background,var(--vscode-editor-background));border-bottom:1px solid rgba(128,128,128,0.16);box-shadow:0 2px 6px rgba(0,0,0,0.12)}
       #topBarPrimary{display:grid;grid-template-columns:minmax(190px,.9fr) minmax(280px,1.45fr) minmax(150px,.65fr);align-items:center;gap:8px;padding:0}
       #topBarAdvanced{display:none;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:8px;padding-top:7px;border-top:1px solid rgba(128,128,128,0.16)}
       #topBarAdvanced.open{display:grid}
@@ -67,7 +67,8 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       #modelSelect{flex:1;min-width:0;max-width:none;font-size:12px;padding:3px 6px;background:var(--vscode-dropdown-background);color:var(--vscode-dropdown-foreground);border:1px solid var(--vscode-dropdown-border,rgba(128,128,128,0.4));border-radius:4px}
       #modeSelect{flex:0 0 108px;min-width:0;background:var(--vscode-dropdown-background);color:var(--vscode-dropdown-foreground);border:1px solid var(--vscode-dropdown-border,rgba(128,128,128,0.4))}
       #connStatus{font-size:11px;opacity:0.78;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right}
-      @media(max-width:760px){#topBarPrimary{grid-template-columns:minmax(0,1fr) auto;gap:6px}.model-section{grid-column:1/-1}.connection-section{display:none}.control-section.advanced-section{grid-template-columns:minmax(0,1fr)}.control-section-label{grid-column:auto}.advanced-section .toolbar-group{padding:0;border:0;background:transparent}.advanced-section select,.advanced-section input{max-width:100%!important;min-width:0!important}}
+      @media(max-width:760px){#topBarPrimary{display:flex;flex-wrap:nowrap;grid-template-columns:none;gap:5px;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;padding-bottom:2px}.session-section{flex:1 1 auto;min-width:100px}.model-section{flex:1 1 auto;min-width:120px;grid-column:auto}#chatSessionSelect{max-width:110px}#modelSelect{max-width:130px}#modeSelect{flex:0 0 76px}.connection-section{display:none}.control-section{padding:4px 5px}.control-section.advanced-section{grid-template-columns:minmax(0,1fr)}.control-section-label{grid-column:auto}.advanced-section .toolbar-group{padding:0;border:0;background:transparent}.advanced-section select,.advanced-section input{max-width:100%!important;min-width:0!important}}
+      @media(max-width:380px){#topBarPrimary{gap:3px}.control-section{padding:3px 4px;gap:3px}#chatSessionSelect{max-width:70px}#modelSelect{max-width:88px}#modeSelect{flex:0 0 56px}.icon-btn{padding:2px 3px;font-size:13px}#topBarToggle{padding:2px 4px;font-size:10px}}
       .icon-btn{background:none;border:none;cursor:pointer;padding:3px 6px;border-radius:5px;font-size:15px;color:var(--vscode-editor-foreground);opacity:0.68;line-height:1;transition:opacity 0.12s,background 0.12s}
       .icon-btn:hover{opacity:1;background:rgba(128,128,128,0.18)}
       .icon-btn.active{color:var(--vscode-button-background,#0e639c);opacity:1}
@@ -212,9 +213,17 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       .todo-heading{display:flex;align-items:center;gap:7px;min-width:0;color:var(--todo-accent);font-size:0.8em;font-weight:700;letter-spacing:0}
       .todo-heading-icon{width:19px;height:19px;display:inline-grid;place-items:center;border-radius:4px;background:color-mix(in srgb,var(--todo-accent) 15%,transparent);font-size:12px;flex-shrink:0}
       .todo-count{font-size:0.76em;color:var(--vscode-descriptionForeground,#999);font-variant-numeric:tabular-nums;white-space:nowrap}
-      .todo-progress-track,.agent-todos-progress-track{grid-column:1/-1;height:4px;overflow:hidden;background:rgba(128,128,128,0.2);border-radius:2px}
+      .todo-progress-track,.agent-todos-progress-track{grid-column:1/-1;height:4px;overflow:hidden;background:rgba(128,128,128,0.2);border-radius:2px;position:relative}
       .todo-progress-fill,.agent-todos-progress-fill{height:100%;width:0;background:var(--todo-accent);border-radius:inherit;transition:width 0.35s ease}
+      .todo-progress-fill.todo-progress-indeterminate{width:35%!important;animation:todoIndeterminate 1.1s ease-in-out infinite}
+      @keyframes todoIndeterminate{0%{transform:translateX(-100%)}100%{transform:translateX(285%)}}
+      .agent-todos-header{position:sticky;top:0;z-index:1;background:var(--vscode-sideBar-background,var(--vscode-editor-background));padding-bottom:2px}
       .team-todo-item,.agent-todo-item{display:grid;grid-template-columns:20px 22px minmax(0,1fr) auto;gap:7px;align-items:start;padding:6px 5px;border-top:1px solid rgba(128,128,128,0.12);font-size:0.82em;line-height:1.42;transition:background 0.15s,color 0.15s}
+      .agent-todo-item{grid-template-columns:14px 20px 22px minmax(0,1fr) auto}
+      .agent-todo-toggle{cursor:pointer;width:14px;text-align:center;font-size:9px;opacity:0.55;line-height:1.8;user-select:none;flex-shrink:0}
+      .agent-todo-toggle:hover{opacity:1}
+      .agent-todo-toggle-spacer{width:14px;flex-shrink:0}
+      .agent-todo-item.has-children .agent-todo-text{font-weight:600}
       .team-todo-item:hover,.agent-todo-item:hover{background:rgba(128,128,128,0.08)}
       .team-todo-status,.agent-todo-icon{width:18px;height:18px;display:grid;place-items:center;border:1px solid rgba(128,128,128,0.36);border-radius:50%;font-size:10px;line-height:1;flex-shrink:0}
       .todo-index{font-size:10px;color:var(--vscode-descriptionForeground,#999);font-variant-numeric:tabular-nums;padding-top:2px;text-align:center}
@@ -223,9 +232,10 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       .team-todo-item.t-done .team-todo-status,.agent-todo-item.at-done .agent-todo-icon{color:var(--todo-done);border-color:color-mix(in srgb,var(--todo-done) 65%,transparent);background:color-mix(in srgb,var(--todo-done) 12%,transparent)}
       .team-todo-item.t-done .team-todo-task,.agent-todo-item.at-done .agent-todo-text{color:var(--vscode-descriptionForeground,#999);text-decoration:line-through;opacity:0.58}
       .team-todo-item.t-running,.agent-todo-item.at-active{background:color-mix(in srgb,var(--todo-accent) 8%,transparent)}
-      .team-todo-item.t-running .team-todo-status,.agent-todo-item.at-active .agent-todo-icon{color:var(--todo-accent);border-color:var(--todo-accent);animation:todoPulse 1.4s ease-in-out infinite}
+      .team-todo-item.t-running .team-todo-status,.agent-todo-item.at-active .agent-todo-icon{color:var(--todo-accent);border-color:var(--todo-accent);animation:todoPulse 1.4s ease-in-out infinite,todoSpin 1.1s linear infinite}
       .team-todo-item.t-running .team-todo-task,.agent-todo-item.at-active .agent-todo-text{color:var(--todo-accent);font-weight:600}
       @keyframes todoPulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--todo-accent) 0%,transparent)}50%{box-shadow:0 0 0 3px color-mix(in srgb,var(--todo-accent) 18%,transparent)}}
+      @keyframes todoSpin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
       /* Shadow Staging Panel — VS Code diff toolbar 风格 */
       #shadowPanel{display:none;border-top:1px solid rgba(128,128,128,0.2);background:var(--vscode-editor-background);box-sizing:border-box;width:100%;user-select:none}
       .shadow-bar{display:flex;align-items:center;gap:0;padding:0 8px;height:28px;font-size:12px;cursor:pointer;border-bottom:1px solid transparent;transition:background 0.1s}
@@ -270,8 +280,11 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       #debatePicker.visible{display:block}
       #teamPicker{display:none;padding:4px 8px 6px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;margin:2px 0;background:rgba(128,128,128,0.05);max-height:130px;overflow-y:auto}
       #teamPicker.visible{display:block}
-      #comparePicker{display:none;padding:4px 8px 6px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;margin:2px 0;background:rgba(128,128,128,0.05);max-height:120px;overflow-y:auto}
+      #comparePicker{display:none;padding:4px 8px 6px;border:1px solid rgba(128,128,128,0.25);border-radius:6px;margin:2px 0;background:rgba(128,128,128,0.05)}
       #comparePicker.visible{display:block}
+      #comparePickerList{max-height:40vh;overflow-y:auto}
+      #bottomBar:has(#comparePicker.visible){max-height:60vh}
+      #comparePickerList.collapsed{display:none}
       #teamPickerBar,#debatePickerBar,#comparePickerBar{display:flex;align-items:center;gap:6px;margin-bottom:4px;flex-wrap:wrap}
       .team-pick-row{display:flex;align-items:center;gap:5px;padding:1px 2px}
       .team-pick-row label{font-size:12px;cursor:pointer;user-select:none}
@@ -395,6 +408,17 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       .perm-btn-always:hover{background:rgba(0,122,204,0.32)}
       .perm-btn-deny{background:rgba(220,30,30,0.18);border-color:rgba(220,50,50,0.5);color:var(--vscode-terminal-ansiRed,#f87070)}
       .perm-btn-deny:hover{background:rgba(220,30,30,0.32)}
+      /* Ask User（Agent 主動提問 + 選項按鈕，類似 Copilot askQuestions） */
+      #askUserBar{display:none;padding:8px 10px;background:rgba(79,193,255,0.1);border:1px solid rgba(79,193,255,0.45);border-radius:6px;margin:4px 0;gap:8px;flex-direction:column}
+      #askUserBar.visible{display:flex}
+      #askUserQuestion{font-size:12px;line-height:1.5;word-break:break-word;font-weight:600}
+      #askUserOptions{display:flex;gap:6px;flex-wrap:wrap}
+      .ask-opt-btn{font-size:12px;padding:4px 12px;border-radius:4px;border:1px solid rgba(79,193,255,0.5);background:rgba(79,193,255,0.16);color:#4fc1ff;cursor:pointer;font-weight:600}
+      .ask-opt-btn:hover{background:rgba(79,193,255,0.3)}
+      #askUserFreeform{display:flex;gap:6px}
+      #askUserFreeformInput{flex:1;font-size:12px;padding:4px 8px;border-radius:4px;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border,rgba(128,128,128,0.4));outline:none}
+      #askUserSubmit{font-size:12px;padding:4px 12px;border-radius:4px;border:1px solid rgba(0,200,0,0.5);background:rgba(0,180,0,0.18);color:var(--vscode-terminal-ansiGreen,#4ec94e);cursor:pointer;font-weight:600}
+      #askUserSubmit:hover{background:rgba(0,180,0,0.32)}
       /* WhatsApp QR 綁定 */
       #waQrModal{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.75);z-index:5000;align-items:center;justify-content:center}
       #waQrModal.visible{display:flex}
@@ -433,10 +457,109 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       .slash-item:hover,.slash-item.slash-active{background:var(--vscode-list-activeSelectionBackground,#094771);color:var(--vscode-list-activeSelectionForeground,#fff);border-left-color:var(--vscode-focusBorder,#007fd4)}
       .slash-cmd{font-weight:600;min-width:128px;font-family:var(--vscode-editor-font-family,monospace);color:var(--vscode-symbolIcon-stringForeground,#ce9178)}
       .slash-desc{opacity:0.75;font-size:11px}
+      /* ── UI polish：鍵盤焦點、下拉選單一致性、窄面板保護、減少動態效果 ───────────── */
+      button:focus-visible,select:focus-visible,summary:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--vscode-focusBorder,#007fd4);outline-offset:1px}
+      select{background:var(--vscode-dropdown-background);color:var(--vscode-dropdown-foreground);border:1px solid var(--vscode-dropdown-border,rgba(128,128,128,0.4));border-radius:4px;font-family:inherit;max-width:100%;cursor:pointer}
+      select:hover:not(:disabled){border-color:var(--vscode-focusBorder,#007fd4)}
+      button:disabled,select:disabled{cursor:not-allowed}
+      .icon-btn:active:not(:disabled){transform:scale(0.92)}
+      .icon-btn:disabled{opacity:0.3}
+      #topBarAdvanced.open{max-height:46vh;overflow-y:auto;scrollbar-width:thin;overscroll-behavior:contain}
+      #bottomBar{scrollbar-width:thin;overscroll-behavior:contain}
+      .filemod-list,#chatSearchResults,#slashPopup{scrollbar-width:thin}
+      pre{overflow-x:auto;max-width:100%}
+      .bubble img{max-width:100%;height:auto}
+      .bubble table{display:block;max-width:100%;overflow-x:auto;border-collapse:collapse}
+      .bubble a{color:var(--vscode-textLink-foreground,#3794ff)}
+      .bubble a:hover{color:var(--vscode-textLink-activeForeground,#3794ff)}
+      .msg.user .bubble{user-select:text}
+      #connStatus{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:0.01ms!important;animation-iteration-count:1!important;transition-duration:0.01ms!important;scroll-behavior:auto!important}}
     </style>
   </head>
   <body data-provider="ollama">
-    <div id="chat"></div>
+    <div id="topBar">
+      <div id="topBarPrimary">
+        <div class="control-section session-section" role="group" aria-label="聊天管理">
+          <select id="chatSessionSelect" class="control-grow" aria-label="選擇聊天"></select>
+          <button class="icon-btn" id="newChat" title="新增聊天" aria-label="新增聊天">➕</button>
+          <button id="topBarToggle" title="顯示進階設定" aria-label="顯示進階設定" aria-expanded="false" aria-controls="topBarAdvanced">⚙ ▾</button>
+          <button class="icon-btn" id="clear" title="清除對話" aria-label="清除對話">🗑</button>
+        </div>
+        <div class="control-section model-section" role="group" aria-label="模型與互動模式">
+          <select id="modelSelect" aria-label="選擇模型">${optionsHtml}</select>
+          <select id="modeSelect" aria-label="互動模式" title="互動模式" style="font-size:12px;padding:3px 6px;border-radius:4px">
+          <option value="ask">💬 Ask</option>
+          <option value="agent" selected>🤖 Agent</option>
+          <option value="team">👥 Team</option>
+          <option value="compare">🆚 Compare</option>
+          <option value="debate">⚔️ Debate</option>
+          </select>
+        </div>
+        <div class="control-section connection-section"><span id="connStatus">\u9023\u7dda\uff1a\u6aa2\u67e5\u4e2d\u2026</span></div>
+      </div>
+      <div id="topBarAdvanced">
+        <div class="control-section advanced-section" aria-label="聊天管理">
+          <span class="control-section-label">聊天</span>
+          <div class="toolbar-group">
+          <button class="icon-btn" id="renameChat" title="設定聊天標題" aria-label="設定聊天標題">&#x1F3F7;&#xFE0F;</button>
+          <button class="icon-btn" id="deleteChat" title="刪除此聊天" aria-label="刪除聊天">&#x1F5D1;&#xFE0F;</button>
+          <button class="icon-btn" id="exportChat" title="匯出對話" aria-label="匯出對話">&#x1F4E4;</button>
+          <button class="icon-btn" id="importChat" title="匯入對話" aria-label="匯入對話">&#x1F4E5;</button>
+          <button class="icon-btn" id="searchChatBtn" title="搜尋所有對話" aria-label="搜尋所有對話">&#x1F50D;</button>
+          </div>
+        </div>
+        <div class="control-section advanced-section" aria-label="模型與供應商">
+          <span class="control-section-label">模型與連線</span>
+          <div class="toolbar-group">
+          <span id="providerBadge" class="provider-badge" data-provider="ollama" title="目前供應商">Ollama</span>
+          <span id="modelMultiplier" style="font-size:11px;opacity:0.65;padding:0 3px;white-space:nowrap"></span>
+          <button class="icon-btn" id="refreshModels" title="重整模型 / 測試連線" aria-label="重整模型 / 測試連線">🔄</button>
+          <button class="icon-btn" id="manageModels" title="管理 Ollama 模型（新增 / 刪除）" aria-label="管理 Ollama 模型">⚙️</button>
+          </div>
+        </div>
+        <div class="control-section advanced-section" aria-label="附加與思考">
+          <span class="control-section-label">推理與脈絡</span>
+          <div class="toolbar-group">
+          <button class="icon-btn" id="pickFile" title="附加檔案" aria-label="附加檔案">📎</button>
+          <button class="icon-btn" id="toggleStream" title="切換串流模式" aria-label="切換串流模式">⚡</button>
+          <select id="thinkLevelSelect" aria-label="思考等級" title="思考等級：off 強制關閉、low/medium/high/max 傳對應等級給 Ollama（thinking 模型生效）" style="font-size:12px;padding:3px 6px;border-radius:4px">
+            <option value="off">🚫 不思考</option>
+            <option value="low">💭 低</option>
+            <option value="medium" selected>🧠 中</option>
+            <option value="high">🌌 高</option>
+            <option value="max">🔥 最大</option>
+          </select>
+          <select id="contextDepthSelect" aria-label="深度解析" title="深度解析（注入到 system prompt）：file = 只附帶作用中檔案；outline = 加上工作區結構摘要（檔案樹 + 重要檔 outline）；full = 把整個工作區原始碼倒進 context（受 deepAnalysisMaxKb 容量上限保護）" style="font-size:12px;padding:3px 6px;border-radius:4px">
+            <option value="file" selected>📄 一般</option>
+            <option value="outline">🗂️ 摘要</option>
+            <option value="full">🔬 全讀</option>
+          </select>
+          <select id="shadowModelSelect" aria-label="影子督促模型" title="影子督促人格使用的模型（留空 = 同主人格）" style="font-size:12px;padding:3px 6px;border-radius:4px;max-width:140px">
+            <option value="">🕵️ 同主人格</option>
+          </select>
+          <input type="text" id="shadowKeywordsInput" placeholder="督促觸發詞，逗號分隔" title="影子督促觸發詞：prompt 含任一詞時啟動審查（逗號分隔，留空還原預設）" aria-label="影子督促觸發詞">
+          </div>
+        </div>
+        <div class="control-section advanced-section" aria-label="工具與面板">
+          <span class="control-section-label">工作區與自動化</span>
+          <div class="toolbar-group">
+          <button class="icon-btn" id="memBtn" title="記憶管理" aria-label="記憶管理">🧠</button>
+          <button class="icon-btn" id="statsBtn" title="使用統計 / 效能分析" aria-label="使用統計 / 效能分析">📊</button>
+          <select id="permModeSelect" aria-label="權限模式" title="工具呼叫的批准模式：手動 / AutoPilot 自動判斷 / 全自動批准" style="font-size:12px;padding:3px 6px;border-radius:4px">
+            <option value="manual" selected>✋ 手動確認</option>
+            <option value="autopilot">🛡️ AutoPilot</option>
+            <option value="yolo">🚀 全自動</option>
+          </select>
+          <button class="icon-btn" id="fileModBtn" title="顯示/隱藏修改記錄清單" aria-label="修改記錄">📋</button>
+          <button class="icon-btn" id="organizePhotosBtn" title="整理照片（辨識人物 / 行為並分類）" aria-label="整理照片">🖼️</button>
+          <button class="icon-btn" id="debugBtn" title="Debug Console" aria-label="Debug Console" style="font-size:12px;">🐛</button>
+          <button class="icon-btn" id="proactiveBtn" title="自主連續模式：啟動後 AI 持續執行 tick，直到任務完成或手動停止" aria-label="自主連續模式">🔄</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div id="chat" role="log" aria-live="polite" aria-label="對話內容"></div>
     <div id="agentTodosPanel" style="display:none">
       <div class="agent-todos-panel">
         <div class="agent-todos-header"><div class="todo-heading"><span class="todo-heading-icon">&#x2713;</span><span id="agTodosTitle">任務清單</span></div><span class="todo-count" id="agTodosCount"></span><div class="agent-todos-progress-track"><div class="agent-todos-progress-fill" id="agTodosFill" style="width:0%"></div></div></div>
@@ -460,87 +583,6 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       </div>
     </div>
     <div id="bottomBar">
-      <div id="topBar">
-        <div id="topBarPrimary">
-          <div class="control-section session-section" role="group" aria-label="聊天管理">
-            <select id="chatSessionSelect" class="control-grow" aria-label="選擇聊天"></select>
-            <button class="icon-btn" id="newChat" title="新增聊天" aria-label="新增聊天">➕</button>
-            <button id="topBarToggle" title="顯示進階設定" aria-label="顯示進階設定" aria-expanded="false" aria-controls="topBarAdvanced">⚙ ▾</button>
-            <button class="icon-btn" id="clear" title="清除對話" aria-label="清除對話">🗑</button>
-          </div>
-          <div class="control-section model-section" role="group" aria-label="模型與互動模式">
-            <select id="modelSelect" aria-label="選擇模型">${optionsHtml}</select>
-            <select id="modeSelect" aria-label="互動模式" title="互動模式" style="font-size:12px;padding:3px 6px;border-radius:4px">
-            <option value="ask">💬 Ask</option>
-            <option value="agent" selected>🤖 Agent</option>
-            <option value="team">👥 Team</option>
-            <option value="compare">🆚 Compare</option>
-            <option value="debate">⚔️ Debate</option>
-            </select>
-          </div>
-          <div class="control-section connection-section"><span id="connStatus">\u9023\u7dda\uff1a\u6aa2\u67e5\u4e2d\u2026</span></div>
-        </div>
-        <div id="topBarAdvanced">
-          <div class="control-section advanced-section" aria-label="聊天管理">
-            <span class="control-section-label">聊天</span>
-            <div class="toolbar-group">
-            <button class="icon-btn" id="renameChat" title="設定聊天標題" aria-label="設定聊天標題">&#x1F3F7;&#xFE0F;</button>
-            <button class="icon-btn" id="deleteChat" title="刪除此聊天" aria-label="刪除聊天">&#x1F5D1;&#xFE0F;</button>
-            <button class="icon-btn" id="exportChat" title="匯出對話" aria-label="匯出對話">&#x1F4E4;</button>
-            <button class="icon-btn" id="importChat" title="匯入對話" aria-label="匯入對話">&#x1F4E5;</button>
-            <button class="icon-btn" id="searchChatBtn" title="搜尋所有對話" aria-label="搜尋所有對話">&#x1F50D;</button>
-            </div>
-          </div>
-          <div class="control-section advanced-section" aria-label="模型與供應商">
-            <span class="control-section-label">模型與連線</span>
-            <div class="toolbar-group">
-            <span id="providerBadge" class="provider-badge" data-provider="ollama" title="目前供應商">Ollama</span>
-            <span id="modelMultiplier" style="font-size:11px;opacity:0.65;padding:0 3px;white-space:nowrap"></span>
-            <button class="icon-btn" id="refreshModels" title="重整模型 / 測試連線" aria-label="重整模型 / 測試連線">🔄</button>
-            <button class="icon-btn" id="manageModels" title="管理 Ollama 模型（新增 / 刪除）" aria-label="管理 Ollama 模型">⚙️</button>
-            </div>
-          </div>
-          <div class="control-section advanced-section" aria-label="附加與思考">
-            <span class="control-section-label">推理與脈絡</span>
-            <div class="toolbar-group">
-            <button class="icon-btn" id="pickFile" title="附加檔案" aria-label="附加檔案">📎</button>
-            <button class="icon-btn" id="toggleStream" title="切換串流模式" aria-label="切換串流模式">⚡</button>
-            <select id="thinkLevelSelect" aria-label="思考等級" title="思考等級：off 強制關閉、low/medium/high/max 傳對應等級給 Ollama（thinking 模型生效）" style="font-size:12px;padding:3px 6px;border-radius:4px">
-              <option value="off">🚫 不思考</option>
-              <option value="low">💭 低</option>
-              <option value="medium" selected>🧠 中</option>
-              <option value="high">🌌 高</option>
-              <option value="max">🔥 最大</option>
-            </select>
-            <select id="contextDepthSelect" aria-label="深度解析" title="深度解析（注入到 system prompt）：file = 只附帶作用中檔案；outline = 加上工作區結構摘要（檔案樹 + 重要檔 outline）；full = 把整個工作區原始碼倒進 context（受 deepAnalysisMaxKb 容量上限保護）" style="font-size:12px;padding:3px 6px;border-radius:4px">
-              <option value="file" selected>📄 一般</option>
-              <option value="outline">🗂️ 摘要</option>
-              <option value="full">🔬 全讀</option>
-            </select>
-            <select id="shadowModelSelect" aria-label="影子督促模型" title="影子督促人格使用的模型（留空 = 同主人格）" style="font-size:12px;padding:3px 6px;border-radius:4px;max-width:140px">
-              <option value="">🕵️ 同主人格</option>
-            </select>
-            <input type="text" id="shadowKeywordsInput" placeholder="督促觸發詞，逗號分隔" title="影子督促觸發詞：prompt 含任一詞時啟動審查（逗號分隔，留空還原預設）" aria-label="影子督促觸發詞">
-            </div>
-          </div>
-          <div class="control-section advanced-section" aria-label="工具與面板">
-            <span class="control-section-label">工作區與自動化</span>
-            <div class="toolbar-group">
-            <button class="icon-btn" id="memBtn" title="記憶管理" aria-label="記憶管理">🧠</button>
-            <button class="icon-btn" id="statsBtn" title="使用統計 / 效能分析" aria-label="使用統計 / 效能分析">📊</button>
-            <select id="permModeSelect" aria-label="權限模式" title="工具呼叫的批准模式：手動 / AutoPilot 自動判斷 / 全自動批准" style="font-size:12px;padding:3px 6px;border-radius:4px">
-              <option value="manual" selected>✋ 手動確認</option>
-              <option value="autopilot">🛡️ AutoPilot</option>
-              <option value="yolo">🚀 全自動</option>
-            </select>
-            <button class="icon-btn" id="fileModBtn" title="顯示/隱藏修改記錄清單" aria-label="修改記錄">📋</button>
-            <button class="icon-btn" id="organizePhotosBtn" title="整理照片（辨識人物 / 行為並分類）" aria-label="整理照片">🖼️</button>
-            <button class="icon-btn" id="debugBtn" title="Debug Console" aria-label="Debug Console" style="font-size:12px;">🐛</button>
-            <button class="icon-btn" id="proactiveBtn" title="自主連續模式：啟動後 AI 持續執行 tick，直到任務完成或手動停止" aria-label="自主連續模式">🔄</button>
-            </div>
-          </div>
-        </div>
-      </div>
       <div id="attachedFiles"></div>
       <div id="chatSearchBar">
         <input id="chatSearchInput" type="text" placeholder="&#x641C;&#x5C0B;&#x6240;&#x6709;&#x5C0D;&#x8A71;&#x2026;">
@@ -588,6 +630,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
             </select>
           <span style="flex:1"></span>
           <span id="comparePickerCount">0 已選</span>
+          <button class="team-pick-mini-btn" id="comparePickerToggle" title="展開/收合模型清單">&#x25be;</button>
         </div>
         <div id="comparePickerList"><span style="font-size:11px;opacity:0.6">載入中…</span></div>
       </div>
@@ -618,9 +661,9 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       </div>
       <div id="inputRow">
         <div id="slashPopup"></div>
-        <textarea id="prompt" rows="1" placeholder="輸入訊息… (Enter 送出 / Ctrl+Enter 換行)"></textarea>
+        <textarea id="prompt" rows="1" aria-label="輸入訊息" placeholder="輸入訊息… (Enter 送出 / Ctrl+Enter 換行)"></textarea>
         <div id="breathLight" title="AI 思考狀態"><div class="bl-ring"></div><div class="bl-core"></div><div class="bl-ewrap"><div class="bl-e"></div></div></div>
-        <button id="sendBtn" title="送出">&#9658;</button>
+        <button id="sendBtn" title="送出" aria-label="送出">&#9658;</button>
       </div>
       <div id="permissionBar">
         <div id="permissionDesc"></div>
@@ -639,6 +682,14 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           <button class="perm-btn perm-btn-always" id="permAlways">♾️ 永遠允許此類</button>
           <button class="perm-btn perm-btn-session" id="permSession">🚀 本次全允許</button>
           <button class="perm-btn perm-btn-deny" id="permDeny">❌ 拒絕</button>
+        </div>
+      </div>
+      <div id="askUserBar">
+        <div id="askUserQuestion"></div>
+        <div id="askUserOptions"></div>
+        <div id="askUserFreeform">
+          <input type="text" id="askUserFreeformInput" placeholder="輸入自訂回覆…">
+          <button id="askUserSubmit">送出</button>
         </div>
       </div>
       <div id="waStatusBar">
@@ -663,7 +714,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         </div>
       </div>
       <div id="contextBar"><span class="ctx-label">Context</span><div class="ctx-track"><div class="ctx-fill" style="width:0%;background:#4ec9b0"></div></div><span class="ctx-pct">—</span></div>
-      <div id="statusBar"></div>
+      <div id="statusBar" role="status" aria-live="polite"></div>
     </div>
     <div id="waQrModal">
       <div id="waQrBox">
@@ -1075,6 +1126,8 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
             renderShadowPanel(msg.state);
           }
           else if (msg.type === 'permissionRequest') { showPermissionBar(msg.category, msg.description, msg.forceConfirm, msg.diff); }
+          else if (msg.type === 'askUserRequest') { showAskUserBar(msg.id, msg.question, msg.options, msg.allowFreeform); }
+          else if (msg.type === 'askUserCancel') { hideAskUserBar(); }
           else if (msg.type === 'fileModified') {
             _fileMods.unshift({ filePath: msg.filePath, op: msg.op, ts: msg.ts || Date.now(), linesAdded: msg.linesAdded, linesRemoved: msg.linesRemoved, patch: msg.patch || '' });
             if (_fileMods.length > 100) { _fileMods.pop(); }
@@ -1384,6 +1437,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         _streamNode = null; _agentStepNode = null; _pendingBubble = null; _agentTodosPanel = null;
         _synthNode = null; _orchestratorNode = null; _orchestratorModel = '';
         _todosPanel = null; _todoChecked = 0;
+        _lastAgentTodos = []; _agentTodoCollapsed = {};
         var _atp = document.getElementById('agentTodosPanel'); if (_atp) _atp.style.display = 'none';
         Object.keys(_teamNodes).forEach(function(k){ delete _teamNodes[k]; });
         Object.keys(_debateNodes).forEach(function(k){ delete _debateNodes[k]; });
@@ -1731,11 +1785,13 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         if (running) {
           sendBtn.innerHTML = '&#x23F9;';
           sendBtn.title = '\u505c\u6b62\u57f7\u884c';
+          sendBtn.setAttribute('aria-label', '\u505c\u6b62\u57f7\u884c');
           sendBtn.disabled = false;
           sendBtn.classList.add('stop-mode');
         } else {
           sendBtn.innerHTML = '&#9658;';
           sendBtn.title = '\u9001\u51fa';
+          sendBtn.setAttribute('aria-label', '\u9001\u51fa');
           sendBtn.disabled = prompt.value.trim().length === 0;
           sendBtn.classList.remove('stop-mode');
         }
@@ -1754,6 +1810,8 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         { cmd: '/models',         icon: '&#x1F916;', desc: '\u5217\u51fa\u53ef\u7528\u6a21\u578b\u4e26\u91cd\u65b0\u6574\u7406' },
         { cmd: '/memory',         icon: '&#x1F9E0;', desc: '\u958b\u555f\u9577\u671f\u8a18\u61b6\u9762\u677f' },
         { cmd: '/history',        icon: '&#x1F4DC;', desc: '\u986f\u793a\u76ee\u524d Session \u5c0d\u8a71\u7d71\u8a08' },
+        { cmd: '/tasks',          icon: '&#x1F5C2;&#xFE0F;', desc: '\u986f\u793a\u5148\u524d\u4efb\u52d9\u7d00\u9304\uff08\u5b8c\u6210 / \u4e2d\u6b62 / \u5931\u6557\uff09' },
+        { cmd: '/tasks clear',    icon: '&#x1F5D1;&#xFE0F;', desc: '\u6e05\u9664\u5148\u524d\u4efb\u52d9\u7d00\u9304' },
         { cmd: '/session export', icon: '&#x1F4BE;', desc: '\u5c07\u76ee\u524d\u5c0d\u8a71\u532f\u51fa\u70ba Markdown' },
         { cmd: '/tools',          icon: '&#x1F527;', desc: '\u986f\u793a\u5de5\u5177\u7a3d\u6838\u65e5\u8a8c' },
         { cmd: '/jira',           icon: '&#x1F3AB;', desc: '\u5217\u51fa Jira Issues\uff08\u547c\u53eb jira_list\uff09' },
@@ -1832,7 +1890,9 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       /** 在 doSend 最前面攔截 slash command */
       function tryHandleSlash(text) {
         if (!text.startsWith('/')) return false;
-        var matched = _slashCmds.find(function(c) { return c.cmd === text.trim() || text.trim().indexOf(c.cmd) === 0; });
+        var t = text.trim();
+        var matched = _slashCmds.find(function(c) { return c.cmd === t; })
+          || _slashCmds.filter(function(c) { return t.indexOf(c.cmd) === 0; }).sort(function(a, b) { return b.cmd.length - a.cmd.length; })[0];
         if (matched) { execSlashCommand(matched.cmd); return true; }
         return false;
       }
@@ -1865,6 +1925,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         chat.innerHTML = ''; _streamNode = null; _agentStepNode = null; _pendingBubble = null; _agentTodosPanel = null;
         Object.keys(_teamNodes).forEach(function(k){ delete _teamNodes[k]; }); _synthNode = null; _orchestratorNode = null; _orchestratorModel = '';
         _todosPanel = null; _todoChecked = 0;
+        _lastAgentTodos = []; _agentTodoCollapsed = {};
         var _atpClear = document.getElementById('agentTodosPanel'); if (_atpClear) _atpClear.style.display = 'none';
         saveActiveSessionSnapshot();
         vscode.postMessage({ type: 'clearHistory', sessionId: _activeChatSessionId });
@@ -1949,6 +2010,24 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
 
       var cpr = document.getElementById('comparePickerRefresh');
       if (cpr) cpr.addEventListener('click', function() { vscode.postMessage({ type: 'fetchTeamModels' }); });
+
+      var cprToggle = document.getElementById('comparePickerToggle');
+      var cprList = document.getElementById('comparePickerList');
+      if (cprToggle && cprList) {
+        var _setCprOpen = function(open) {
+          cprList.classList.toggle('collapsed', !open);
+          cprToggle.textContent = open ? '\u25be' : '\u25b8';
+          cprToggle.title = open ? '收合模型清單' : '展開模型清單';
+        };
+        var _cprSaved = null;
+        try { _cprSaved = localStorage.getItem('amiClaw_comparePickerOpen'); } catch(e) {}
+        _setCprOpen(_cprSaved !== '0');
+        cprToggle.addEventListener('click', function() {
+          var open = cprList.classList.contains('collapsed');
+          _setCprOpen(open);
+          try { localStorage.setItem('amiClaw_comparePickerOpen', open ? '1' : '0'); } catch(e) {}
+        });
+      }
 
       var dpr = document.getElementById('debatePickerRefresh');
       if (dpr) dpr.addEventListener('click', function() { vscode.postMessage({ type: 'fetchTeamModels' }); });
@@ -2659,14 +2738,19 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
 
       var _todoListNode = null;
       function createTeamTodoListBubble() {
-        // 外觀套用與固定「任務清單」相同的 .team-todos-panel 卡片樣式
+        // 外觀套用與固定「任務清單」相同的 .team-todos-panel 卡片樣式，包含進度 bar（擬定中以不確定進度動畫呈現）
         var wrap = document.createElement('div'); wrap.className = 'msg';
         var bub = document.createElement('div'); bub.className = 'team-todos-panel';
         var hdr = document.createElement('div'); hdr.className = 'team-todos-header';
         var heading = document.createElement('div'); heading.className = 'todo-heading';
         var headingIcon = document.createElement('span'); headingIcon.className = 'todo-heading-icon'; headingIcon.textContent = '\u2705';
         var ttl = document.createElement('span'); ttl.textContent = '\u4efb\u52d9\u6e05\u55ae';
-        heading.appendChild(headingIcon); heading.appendChild(ttl); hdr.appendChild(heading);
+        heading.appendChild(headingIcon); heading.appendChild(ttl);
+        var count = document.createElement('span'); count.className = 'todo-count'; count.textContent = '\u64ec\u5b9a\u4e2d\u2026';
+        var track = document.createElement('div'); track.className = 'todo-progress-track';
+        var fill = document.createElement('div'); fill.className = 'todo-progress-fill todo-progress-indeterminate';
+        track.appendChild(fill);
+        hdr.appendChild(heading); hdr.appendChild(count); hdr.appendChild(track);
         var body = document.createElement('div'); body.className = 'response-body'; body.style.whiteSpace = 'pre-wrap';
         bub.appendChild(hdr); bub.appendChild(body); wrap.appendChild(bub);
         chat.appendChild(wrap); chat.scrollTop = chat.scrollHeight;
@@ -2796,11 +2880,14 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         }
       }
 
+      var _lastAgentTodos = [];
+      var _agentTodoCollapsed = {}; // id -> true 表示該父任務目前收合子任務
       function renderAgentTodos(todos) {
         var panel = document.getElementById('agentTodosPanel');
         if (!panel) return;
         if (!todos || todos.length === 0) { panel.style.display = 'none'; return; }
         panel.style.display = '';
+        _lastAgentTodos = todos;
         var done = todos.filter(function(t) { return t.done; }).length;
         var ttl2 = document.getElementById('agTodosTitle');
         if (ttl2) ttl2.textContent = '\u4efb\u52d9\u6e05\u55ae';
@@ -2810,20 +2897,54 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         if (fill2) fill2.style.width = (todos.length > 0 ? Math.round(done / todos.length * 100) : 0) + '%';
         var list2 = document.getElementById('agTodosList'); if (!list2) return;
         list2.innerHTML = '';
-        var firstPendingFound = false;
+
+        var childrenByParent = {}; // parentId -> AgentTodo[]
+        var roots = [];
         todos.forEach(function(t) {
-          var row = document.createElement('div');
+          if (t.parentId !== undefined && t.parentId !== null) {
+            (childrenByParent[t.parentId] = childrenByParent[t.parentId] || []).push(t);
+          } else {
+            roots.push(t);
+          }
+        });
+
+        var firstPendingFound = false;
+        function renderOne(t, depth) {
+          var children = childrenByParent[t.id] || [];
+          var hasChildren = children.length > 0;
           var isRunning = !t.done && !firstPendingFound;
           if (!t.done) firstPendingFound = true;
-          row.className = 'agent-todo-item' + (t.done ? ' at-done' : isRunning ? ' at-active' : '');
+          var row = document.createElement('div');
+          row.className = 'agent-todo-item' + (t.done ? ' at-done' : isRunning ? ' at-active' : '') + (hasChildren ? ' has-children' : '');
+          row.style.paddingLeft = (14 + depth * 16) + 'px';
+          if (hasChildren) {
+            var collapsed = !!_agentTodoCollapsed[t.id];
+            var toggle = document.createElement('span'); toggle.className = 'agent-todo-toggle';
+            toggle.textContent = collapsed ? '\u25b8' : '\u25be';
+            toggle.title = collapsed ? '\u5c55\u958b\u5b50\u4efb\u52d9' : '\u6536\u5408\u5b50\u4efb\u52d9';
+            toggle.addEventListener('click', function(e) {
+              e.stopPropagation();
+              _agentTodoCollapsed[t.id] = !collapsed;
+              renderAgentTodos(_lastAgentTodos);
+            });
+            row.appendChild(toggle);
+          } else {
+            var spacer0 = document.createElement('span'); spacer0.className = 'agent-todo-toggle-spacer';
+            row.appendChild(spacer0);
+          }
           var icon = document.createElement('span'); icon.className = 'agent-todo-icon';
           icon.textContent = t.done ? '\u2705' : isRunning ? '\u23f3' : '\uD83D\uDCCB';
-          var number = document.createElement('span'); number.className = 'todo-index'; number.textContent = String(todos.indexOf(t) + 1).padStart(2, '0');
+          var number = document.createElement('span'); number.className = 'todo-index'; number.textContent = String(t.id).padStart(2, '0');
           var text = document.createElement('span'); text.className = 'agent-todo-text';
-          text.textContent = t.text;
+          text.textContent = t.text + (hasChildren ? '  (' + children.filter(function(c){ return c.done; }).length + '/' + children.length + ')' : '');
           var spacer = document.createElement('span'); spacer.className = 'team-todo-worker'; spacer.textContent = t.done ? '\u5b8c\u6210' : isRunning ? '\u57f7\u884c\u4e2d' : '\u7b49\u5f85\u4e2d';
-          row.appendChild(icon); row.appendChild(number); row.appendChild(text); row.appendChild(spacer); list2.appendChild(row);
-        });
+          row.appendChild(icon); row.appendChild(number); row.appendChild(text); row.appendChild(spacer);
+          list2.appendChild(row);
+          if (hasChildren && !_agentTodoCollapsed[t.id]) {
+            children.forEach(function(c) { renderOne(c, depth + 1); });
+          }
+        }
+        roots.forEach(function(t) { renderOne(t, 0); });
       }
 
       // ── Shadow Staging Panel ─────────────────────────────────────────────────
@@ -3931,6 +4052,52 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         vscode.postMessage({ type: 'permissionResponse', allow: false, always: false, category: cat });
       });
 
+      // ── Ask User：Agent 主動提問 + 選項按鈕（類似 Copilot askQuestions） ─────────
+      var _currentAskUserId = '';
+      function showAskUserBar(id, question, options, allowFreeform) {
+        _currentAskUserId = id || '';
+        var bar = document.getElementById('askUserBar');
+        var qEl = document.getElementById('askUserQuestion');
+        var optsEl = document.getElementById('askUserOptions');
+        var freeformRow = document.getElementById('askUserFreeform');
+        var input = document.getElementById('askUserFreeformInput');
+        if (!bar || !qEl || !optsEl) return;
+        qEl.textContent = '\u2753 ' + (question || '');
+        appendMessage('assistant', '\u2753 ' + (question || ''));
+        optsEl.innerHTML = '';
+        (Array.isArray(options) ? options : []).forEach(function(opt) {
+          var b = document.createElement('button');
+          b.className = 'ask-opt-btn';
+          b.textContent = opt;
+          b.addEventListener('click', function() { submitAskUser(opt); });
+          optsEl.appendChild(b);
+        });
+        if (freeformRow) freeformRow.style.display = allowFreeform === false ? 'none' : 'flex';
+        if (input) input.value = '';
+        bar.classList.add('visible');
+      }
+      function hideAskUserBar() {
+        var bar = document.getElementById('askUserBar');
+        if (bar) bar.classList.remove('visible');
+        _currentAskUserId = '';
+      }
+      function submitAskUser(answer) {
+        var id = _currentAskUserId;
+        var finalAnswer = (answer || '').trim();
+        if (!finalAnswer) return;
+        hideAskUserBar();
+        appendMessage('user', finalAnswer);
+        vscode.postMessage({ type: 'askUserResponse', id: id, answer: finalAnswer });
+      }
+      var askUserSubmit = document.getElementById('askUserSubmit');
+      var askUserFreeformInput = document.getElementById('askUserFreeformInput');
+      if (askUserSubmit) askUserSubmit.addEventListener('click', function() {
+        submitAskUser(askUserFreeformInput ? askUserFreeformInput.value : '');
+      });
+      if (askUserFreeformInput) askUserFreeformInput.addEventListener('keydown', function(e) {
+        if (e.key === 'Enter') { e.preventDefault(); submitAskUser(askUserFreeformInput.value); }
+      });
+
       // ── 權限模式 dropdown：手動 / AutoPilot / 全自動（三檔互斥） ─────────────────
       var permModeSelect = document.getElementById('permModeSelect');
       function setPermModeUi(mode) {
@@ -3958,7 +4125,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       var thinkLevelSelect = document.getElementById('thinkLevelSelect');
       function setThinkLevelUi(level) {
         if (!thinkLevelSelect) return;
-        var v = (level === 'off' || level === 'low' || level === 'medium' || level === 'high') ? level : 'medium';
+        var v = (level === 'off' || level === 'low' || level === 'medium' || level === 'high' || level === 'max') ? level : 'medium';
         if (thinkLevelSelect.value !== v) { thinkLevelSelect.value = v; }
       }
       if (thinkLevelSelect) {

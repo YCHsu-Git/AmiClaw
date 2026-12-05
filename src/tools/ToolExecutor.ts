@@ -48,6 +48,8 @@ export class ToolExecutor {
   private _telemetryHook: ReturnType<typeof createTelemetryHook> | undefined;
   // Compare 模式公平性限制：非 null 時，僅允許存取 compare-results/<ownDir>，禁止讀取其他模型的產出
   private _compareGuard: { ownDir: string } | null = null;
+  // Compare 等模式在多次 handleAgent 呼叫間需保留任務樹，true 時 clearAgentTodos() 不動作
+  private _suppressAutoClearTodos = false;
 
   public constructor(private readonly _callbacks: ToolExecutorCallbacks) {
     this._audit = new ToolAuditLog(this._callbacks.getExtensionContext());
@@ -99,6 +101,17 @@ export class ToolExecutor {
     return this._policy.resolvePending(allow);
   }
 
+  /** 供 ollama-chat.ts 收到 webview 的 askUserResponse 訊息時呼叫，解開 ask_user 工具的 pending promise */
+  public resolveAskUser(id: string, answer: string): boolean {
+    return this._vscodeProvider.resolveAskUser(id, answer);
+  }
+
+  /** 放行所有等待中的 ask_user（停止 / 清除對話時呼叫），並通知 webview 收起提問列 */
+  public cancelPendingAskUser(): void {
+    this._vscodeProvider.cancelPendingAskUser();
+    this._callbacks.postToWebview({ type: 'askUserCancel' });
+  }
+
   public getAlwaysAllow(): ReadonlySet<string> {
     return this._policy.getAlwaysAllow();
   }
@@ -108,7 +121,31 @@ export class ToolExecutor {
   }
 
   public clearAgentTodos(): void {
+    if (this._suppressAutoClearTodos) { return; }
     this._vscodeProvider.clearTodos();
+  }
+
+  /** Compare 等模式需在多次 handleAgent 呼叫之間保留任務樹，設為 true 時 clearAgentTodos() 不動作 */
+  public suppressAutoClearTodos(suppress: boolean): void {
+    this._suppressAutoClearTodos = suppress;
+  }
+
+  /** 非經由 LLM 工具呼叫，直接新增一筆系統層級 todo（例如 Compare 模式為每個 LLM 建立的第一層節點） */
+  public addSystemTodo(text: string, parentId?: number): number {
+    const todo = this._vscodeProvider.addSystemTodo(text, parentId);
+    this._callbacks.postToWebview({ type: 'agentTodoUpdate', todos: this._vscodeProvider.getTodos() });
+    return todo.id;
+  }
+
+  /** 非經由 LLM 工具呼叫，直接標記指定 todo 為完成 */
+  public markTodoDone(id: number): void {
+    this._vscodeProvider.markDone(id);
+    this._callbacks.postToWebview({ type: 'agentTodoUpdate', todos: this._vscodeProvider.getTodos() });
+  }
+
+  /** 之後 manage_todo(add) 若未指定 parent_id，自動掛為此 id 的子任務；傳 null 解除 */
+  public setDefaultTodoParent(parentId: number | null): void {
+    this._vscodeProvider.setDefaultParent(parentId);
   }
 
   /** 供影子督促人格取得未結案待辦項目 */

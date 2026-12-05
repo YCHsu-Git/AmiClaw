@@ -30,9 +30,11 @@ export function getCurrentThinkingLevel(): ThinkingLevel {
 
 export function getOllamaThinkParam(model: string): { think?: boolean | string } {
   const level = getCurrentThinkingLevel();
+  const isGptOss = model.toLowerCase().includes('gpt-oss');
+  // gpt-oss 不能完全關閉思考，只接受 low/medium/high 字串；其他 thinking 模型僅接受 boolean，送字串會被 Ollama 拒絕
+  if (isGptOss) { return { think: level === 'off' ? 'low' : level === 'max' ? 'high' : level }; }
   if (level === 'off') { return { think: false }; }
   if (!supportsThinking(model)) { return {}; }
-  if (level === 'low' || level === 'medium') { return { think: level }; }
   return { think: true };
 }
 
@@ -353,6 +355,9 @@ export function ollamaChatCallStream(
             resolve({ role: 'assistant', content: content || null, thinking: accThinking || undefined, truncated: wasTruncated || undefined });
           }
         });
+        // 連線中途被切斷時 'end' 不會觸發，否則 Promise 永遠不會 settle（Worker 會一直卡在 ⏳）
+        res.on('error', (e: Error) => reject(new Error('Ollama 連線中斷：' + e.message)));
+        res.on('close', () => { if (!res.complete) reject(new Error('Ollama 連線中斷（回應未完成）')); });
       });
       req.on('error', (e: NodeJS.ErrnoException) => reject(ollamaConnectError(new URL(baseUrl).hostname, e)));
       req.setTimeout(600000, () => { req.destroy(new Error('Agent 呼叫逾時 (600s)')); });

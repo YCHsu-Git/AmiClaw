@@ -24,6 +24,16 @@ export interface TeamManagerCallbacks {
   executeTool: (name: string, args: Record<string, unknown>) => Promise<string>;
   /** Compare 模式公平性限制：非 null 時工具僅能存取 compare-results/<ownDir>，傳 null 解除限制 */
   setCompareGuard: (ownDir: string | null) => void;
+  /** 清空「任務清單」（agentTodoUpdate 的任務樹） */
+  clearAgentTodos: () => void;
+  /** 多次 executeAgent 呼叫間保留任務樹（避免每次切換模型時被自動清空），true = 暫停自動清空 */
+  suppressTodoAutoClear: (suppress: boolean) => void;
+  /** 非經由 LLM，直接新增一筆系統層級 todo（如 Compare 模式每個 LLM 的第一層節點），回傳其 id */
+  addSystemTodo: (text: string, parentId?: number) => number;
+  /** 非經由 LLM，直接標記指定 todo 為完成 */
+  markTodoDone: (id: number) => void;
+  /** 之後 manage_todo(add) 若未指定 parent_id，自動掛為此 id 的子任務；傳 null 解除 */
+  setDefaultTodoParent: (parentId: number | null) => void;
   getSystemContent: (includeAtlassian?: boolean) => string;
   trackUsage: (model: string, tokens: number, multiplier?: string, toolCall?: boolean) => void;
   trackLatency: (model: string, ms: number) => void;
@@ -963,7 +973,11 @@ export class TeamManager {
     const dirNames = TeamManager._uniqueSanitizedNames(allModels);
 
     this._teamCancel = false;
-    this._panel.webview.postMessage({ type: 'teamTodoList', tasks: allModels.map((m, i) => `[${i + 1}/${allModels.length}] ${getDisplay(m)}`) });
+    // 任務清單使用層次結構：第一層 = 每個 LLM，第二層 = 該 LLM 自己呼叫 manage_todo 新增的子任務
+    this._callbacks.clearAgentTodos();
+    this._callbacks.suppressTodoAutoClear(true);
+    // 開跑前先把全部 N 個模型的頂層項目一次建立好，讓面板能顯示完整佇列（而非跑到誰才臨時新增誰）
+    const modelTodoIds = allModels.map((m, mi) => this._callbacks.addSystemTodo(`🆚 [${mi + 1}/${allModels.length}] ${getDisplay(m)}`));
 
     const origPost = this._panel.webview.postMessage.bind(this._panel.webview);
 
@@ -975,7 +989,8 @@ export class TeamManager {
       const dirName = dirNames[mi];
       const id = `tcmp_${mi}`;
 
-      this._panel.webview.postMessage({ type: 'teamTodoStart', idx: mi, worker: display });
+      const modelTodoId = modelTodoIds[mi];
+      this._callbacks.setDefaultTodoParent(modelTodoId);
       this._panel.webview.postMessage({ type: 'teamMemberStart', id, model: `🆚 [${mi + 1}/${allModels.length}] ${display}`, color, task: prompt });
 
       // 借用 Agent 執行通道，但把輸出導回本 compare 成員泡泡，而非主聊天視窗
@@ -998,12 +1013,15 @@ export class TeamManager {
         origPost({ type: 'teamResponseChunk', id, chunk: `\n[錯誤] ${e instanceof Error ? e.message : String(e)}` });
       } finally {
         this._callbacks.setCompareGuard(null);
+        this._callbacks.setDefaultTodoParent(null);
+        this._callbacks.markTodoDone(modelTodoId);
       }
 
       (this._panel.webview as { postMessage: (msg: object) => Thenable<boolean> }).postMessage = origPost;
       this._panel.webview.postMessage({ type: 'teamMemberEnd', id });
-      this._panel.webview.postMessage({ type: 'teamTodoDone', idx: mi });
     }
+
+    this._callbacks.suppressTodoAutoClear(false);
 
     if (this._teamCancel) { this._panel.webview.postMessage({ type: 'teamEnd', agentFollows: false }); return; }
 

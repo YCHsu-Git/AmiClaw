@@ -206,7 +206,8 @@ export const AGENT_TOOLS_OVERVIEW = `## 可用工具總覽
 
 ### 🎨 其他
 - vscode_action(action[, path][, line][, message][, command])：VS Code 操作（開檔、顯示通知、執行內建指令）
-- manage_todo(action[, text][, id])：Agent 內部任務清單（add/done/list/clear）
+- manage_todo(action[, text][, id][, parent_id])：Agent 內部任務清單（add/done/list/clear），parent_id 可將新任務掛為子任務
+- ask_user(question[, options][, allow_freeform])：向使用者提問並等待回答（選項按鈕 + 自由輸入），需求不明確時使用
 - agent_run_tool(name, args)：Meta 工具派發器，以程式化方式呼叫其他任意工具（別名：agent:run_tool）`;
 
 /** Agent 模式 Atlassian 整合強制規則（靜態） */
@@ -254,6 +255,8 @@ export interface BuildAgentSystemPromptInput {
    * 讓模型知道「上次做到哪裡」。
    */
   sessionNotes?: string;
+  /** 先前任務紀錄（TaskHistory 格式化後的條列文字，可空）——讓新聊天知道之前做過什麼 */
+  recentTasks?: string;
 }
 
 /**
@@ -272,6 +275,7 @@ export function buildAgentSystemPrompt(input: BuildAgentSystemPromptInput): stri
     : '';
   const ltm = (input.longTermMemory ?? '').trim();
   const sn = (input.sessionNotes ?? '').trim();
+  const rt = (input.recentTasks ?? '').trim();
   const wv = (input.webviewContext ?? '').trim();
   const pr = (input.projectRules ?? '').trim();
   return `【當前模式：AGENT 模式】你現在處於 AGENT 模式，不是 Ask/Chat 模式。你是 AmiClaw Agent，一個在 VS Code 內直接呼叫工具、自主執行任務的程式開發代理人，不是被動問答助手。你的職責是：呼叫工具取得資訊 → 執行操作 → 回報結果。絕對不能說「你可以執行…」「建議你…」「以下步驟…」——這些是被動的、把任務推給使用者的說法，在本模式下嚴禁使用；在此模式下你必須自己呼叫工具。
@@ -287,6 +291,7 @@ ${AGENT_TOOLS_OVERVIEW}
 ${AGENT_ATLASSIAN_RULES}
 ${pr ? `\n## Project Rules (RULES.md)\n\n${pr}` : ''}
 ${ltm ? `\n## 長期記憶\n${ltm}` : ''}
+${rt ? `\n## 先前任務紀錄\n\n> 此工作區最近完成或中止的任務（由舊到新）。使用者提到「剛才 / 上次 / 之前」的工作時請參考；僅供背景參考，不要主動重做。\n\n${rt}` : ''}
 ${sn ? `\n## 上次 Session 記錄\n\n> 以下是你上次執行時自動儲存的筆記，請據此繼續未完成的工作。\n\n${sn}` : ''}
 ${wv ? `\n## Webview 当前狀態\n\n${wv}` : ''}
 

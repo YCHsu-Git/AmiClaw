@@ -10,7 +10,7 @@
     "amiAiClaw.model": "openai::http://intelnode2:1234||deepseek/deepseek-v4-flash",
     "amiAiClaw.models": ["openai::http://intelnode2:1234||deepseek/deepseek-v4-flash", "qwen3.8:27b"],
     "amiAiClaw.thinkingLevel": "max",
-    "amiAiClaw.contextDepth": "file",
+    "amiAiClaw.contextDepth": "full",
     "amiAiClaw.visionModel": "llava",
     "amiAiClaw.autoPilotEnabled": true,
     "amiAiClaw.agentAutoApproveWrite": false,

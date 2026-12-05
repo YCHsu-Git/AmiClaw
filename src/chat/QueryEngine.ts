@@ -134,8 +134,6 @@ interface RoutedModel {
 
 export class QueryEngine {
   private _pendingSendCts: vscode.CancellationTokenSource | null = null;
-  private _lastOllamaUrl = '';
-  private _lastOllamaModel = '';
   private _modelContextLength = 0;   // 從 Ollama /api/show 取得的實際 context window（0 = 未知）
   private _stickyPromptCache = new Map<string, StickyPromptCacheEntry>();
   private _stickyRouteByModel = new Map<string, string>();
@@ -477,11 +475,11 @@ export class QueryEngine {
     let systemContent = await this.buildSystemContentWithStickyCache(normalizedModel);
     const chatHistory = this._callbacks.getChatHistory();
     await this.autoSummarizeHistory(chatHistory, model, baseUrl);
-    // 通知 webview 更新 context 百分比
+    // 通知 webview 更新 context 百分比（門檻需與 autoSummarizeHistory 一致，否則永遠顯示接近 0%）
     try {
       const cfg = vscode.workspace.getConfiguration('amiAiClaw');
       const cfgThreshold = cfg.get<number>('autoSummarizeThreshold', 8000);
-      const threshold = this._modelContextLength > 0 ? this._modelContextLength : cfgThreshold;
+      const threshold = this._modelContextLength > 0 ? Math.floor(this._modelContextLength * 0.45) : cfgThreshold;
       const { estimateTokens } = this._services;
       const tokens = Math.ceil(estimateTokens(chatHistory.map(m => messageTokenText(m)).join('')));
       const pct = Math.round(tokens / threshold * 100);
@@ -1032,48 +1030,37 @@ export class QueryEngine {
       return;
     }
 
-    const previousUrl = this._lastOllamaUrl;
-    const previousModel = this._lastOllamaModel;
-    this._lastOllamaUrl = baseUrl;
-    this._lastOllamaModel = model;
-
-    if (!previousModel || previousModel === model) {
-      return;
-    }
-    if (previousUrl && previousUrl !== baseUrl) {
-      this._callbacks.log(`Model switch: ${previousModel}@${previousUrl} -> ${model}@${baseUrl}，不同 server，跳過 VRAM 釋放`);
-      return;
-    }
-
-    const fromShort = previousModel.split('/').pop();
     const toShort = model.split('/').pop();
+    const newFamily = model.split(':')[0];
 
-    // 先查目前執行中的模型 VRAM 用量，決定是否需要強制卸載
-    const runningInfo = await this._services.ollamaGetRunningModels(baseUrl);
-    const prevFamily = previousModel.split(':')[0];
-    const newFamily  = model.split(':')[0];
-    const oldModelInfo = runningInfo.find(m => m.name === previousModel || m.name.startsWith(prevFamily));
-    const newAlreadyLoaded = runningInfo.some(m => m.name === model || m.name.startsWith(newFamily));
-
-    if (newAlreadyLoaded) {
-      this._callbacks.log(`Model switch: ${previousModel} -> ${model}，新模型已載入，跳過卸載`);
-      return;
-    }
-    if (!oldModelInfo || oldModelInfo.size_vram === 0) {
-      this._callbacks.log(`Model switch: ${previousModel} -> ${model}，舊模型不佔 VRAM（CPU 模式），跳過卸載`);
+    let runningInfo: { name: string; size_vram: number }[];
+    try {
+      runningInfo = await this._services.ollamaGetRunningModels(baseUrl);
+    } catch (e) {
+      this._callbacks.log(`ensureModelReady: 無法查詢 ${baseUrl} 執行中模型，跳過 VRAM 檢查：${e instanceof Error ? e.message : String(e)}`);
       return;
     }
 
-    this._callbacks.log(`Model switch: ${previousModel} -> ${model}，舊模型佔用 VRAM ${(oldModelInfo.size_vram / 1024 ** 3).toFixed(1)} GB，正在卸載`);
-    await this._services.ollamaUnloadModel(baseUrl, previousModel);
+    // 找出所有非目標模型、仍佔用 VRAM 的其他已載入模型；不論它們是透過 Ask/Agent、
+    // Team/Compare/Debate 或其他工作階段載入，一律視為需釋放的殘留，避免 VRAM 累積導致 OOM
+    const staleModels = runningInfo.filter(m => m.name !== model && !m.name.startsWith(newFamily) && m.size_vram > 0);
+    if (staleModels.length === 0) {
+      return;
+    }
+
+    const totalStaleGb = staleModels.reduce((sum, m) => sum + m.size_vram, 0) / 1024 ** 3;
+    this._callbacks.log(`ensureModelReady: 載入 ${model}@${baseUrl} 前，發現 ${staleModels.length} 個其他模型佔用 VRAM 共 ${totalStaleGb.toFixed(1)} GB，正在卸載：${staleModels.map(m => m.name).join(', ')}`);
     this._callbacks.postToWebview({
       type: 'assistant',
-      text: `⏳ 模型切換 ${fromShort} → ${toShort}，等待 VRAM 釋放…`,
+      text: `⏳ 釋放 VRAM 中（卸載 ${staleModels.map(m => m.name.split('/').pop()).join(', ')}），準備載入 ${toShort}…`,
     });
 
+    await Promise.all(staleModels.map(m => this._services.ollamaUnloadModel(baseUrl, m.name)));
+
+    const staleNames = new Set(staleModels.map(m => m.name));
     for (let seconds = 90; seconds > 0; seconds--) {
       const runningModels = await this._services.ollamaListRunningModels(baseUrl);
-      const stillLoaded = runningModels.some((name) => name === previousModel || name.startsWith(prevFamily));
+      const stillLoaded = runningModels.some((name) => staleNames.has(name));
       if (!stillLoaded) {
         const waited = 90 - seconds;
         this._callbacks.log(`VRAM 已釋放，等待結束（用時 ${waited}s）`);

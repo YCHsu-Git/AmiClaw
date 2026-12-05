@@ -5,6 +5,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import type { IToolProvider, ToolExecutionContext } from './IToolProvider';
 import type { ToolPermissionDiff } from '../ToolPolicies';
+import memoryPaths from '../../memdir/paths';
 
 // ── computeUnifiedDiff (moved from ToolExecutor top-level) ────────────────────
 function computeUnifiedDiff(aLines: string[], bLines: string[], fileA: string, fileB: string, contextLines: number): string {
@@ -456,14 +457,20 @@ export class FileSystemProvider implements IToolProvider {
 
   // ── memory_read ───────────────────────────────────────────────────────────────
   private async _memoryRead(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<string> {
-    const fpath = ctx.resolvePath((args.path as string) || 'MEMORY.md');
+    const fpath = this._memoryFilePath(args, ctx);
     try { return Buffer.from(await vscode.workspace.fs.readFile(vscode.Uri.file(fpath))).toString('utf8'); } catch { return `(MEMORY.md 不存在於 ${fpath})`; }
+  }
+
+  // 預設指向與 memdir（LTM 載入點）相同的 <workspace>/.amiclaw/memory/MEMORY.md，而非工作區根目錄
+  private _memoryFilePath(args: Record<string, unknown>, ctx: ToolExecutionContext): string {
+    const p = args.path as string;
+    return p ? ctx.resolvePath(p) : path.join(memoryPaths.getDefaultMemoryDir(), 'MEMORY.md');
   }
 
   // ── memory_write ──────────────────────────────────────────────────────────────
   private async _memoryWrite(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<string> {
     const title = (args.title as string || '').trim(); const content = (args.content as string || '').trim();
-    const action = (args.action as string || 'append'); const fpath = ctx.resolvePath((args.path as string) || 'MEMORY.md');
+    const action = (args.action as string || 'append');     const fpath = this._memoryFilePath(args, ctx);
     if (!title && action !== 'replace') return '請提供 title 參數';
     let text = ''; try { text = Buffer.from(await vscode.workspace.fs.readFile(vscode.Uri.file(fpath))).toString('utf8'); } catch { text = '# Memory\n'; }
     const ts = new Date().toISOString().slice(0, 10);
