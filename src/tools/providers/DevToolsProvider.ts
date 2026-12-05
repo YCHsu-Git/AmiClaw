@@ -9,6 +9,7 @@ import * as http from 'http';
 import * as https from 'https';
 import { URL } from 'url';
 import type { IToolProvider, ToolExecutionContext } from './IToolProvider';
+import { isCommandNotFound } from './cmdUtil';
 
 const TOOLS = new Set(['lint_fix','run_tests','generate_docs','refactor_suggest','organize_photos','db_query','agent_run_tool','usage_analysis','shadow_test']);
 
@@ -141,7 +142,7 @@ export class DevToolsProvider implements IToolProvider {
           if (tried >= cmds.length) { res('錯誤：找不到 Python，無法執行 SQLite 查詢'); return; }
           const c = cmds[tried++];
           (require('child_process') as typeof import('child_process')).exec(`${c} "${tmp}"`, { cwd: ctx.wsRoot||process.cwd(), timeout: 30000 }, (_e, o, e) => {
-            if (_e && (_e as NodeJS.ErrnoException).code==='ENOENT') { tryNext(); return; }
+            if (isCommandNotFound(_e, e)) { tryNext(); return; }
             res(((o||'')+(e?(o?'\n[stderr]\n':'[stderr]\n')+e:'')).trim().slice(0,8000)||'（無輸出）');
           });
         };

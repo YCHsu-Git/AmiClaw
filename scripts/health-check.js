@@ -31,6 +31,17 @@ function icon(status) {
   }
 }
 
+/**
+ * 以目前的 node 直接執行 typescript/lib/tsc.js：
+ * 舊版呼叫 node_modules/.bin/tsc —— Windows 上那是 shell script（要 tsc.cmd），而且 node_modules 不完整時
+ * 指令根本跑不起來，卻因為「找不到 error TS 行」而被報告成「0 個錯誤 / 成功」。
+ */
+function tscCommand(extraArgs) {
+  const tscJs = path.join(__dirname, "..", "node_modules", "typescript", "lib", "tsc.js");
+  if (!fs.existsSync(tscJs)) { return null; }
+  return `"${process.execPath}" "${tscJs}" ${extraArgs} -p tsconfig.json`;
+}
+
 function exec(cmd) {
   try {
     return { stdout: execSync(cmd, { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] }), code: 0 };
@@ -69,10 +80,16 @@ function checkCodeSize() {
 // 2. TypeScript 编译检查
 // ---------------------------------------------------------------------------
 function checkTypeScript() {
-  const tsc = path.join(__dirname, "..", "node_modules", ".bin", "tsc");
-  const result = exec(`"${tsc}" --noEmit -p tsconfig.json`);
+  const cmd = tscCommand("--noEmit");
+  if (!cmd) { add("TS 编译错误", "找不到 TypeScript（請先 npm install）", "error"); return; }
+  const result = exec(cmd);
   const errorLines = result.stdout.split("\n").filter(l => /error TS/.test(l));
   const errorCount = errorLines.length;
+  // 結束碼非 0 卻沒有任何 `error TS` 行 = tsc 本身沒能正常執行，不能當成「0 個錯誤」
+  if (result.code !== 0 && errorCount === 0) {
+    add("TS 编译错误", "tsc 無法執行: " + result.stdout.trim().slice(0, 120), "error");
+    return;
+  }
   add("TS 编译错误", errorCount, errorCount === 0 ? "ok" : errorCount < 10 ? "warn" : "error");
 }
 
@@ -80,12 +97,18 @@ function checkTypeScript() {
 // 3. 冗余代码（knip）
 // ---------------------------------------------------------------------------
 function checkUnused() {
-  const knip = path.join(__dirname, "..", "node_modules", ".bin", "knip");
+  const knip = path.join(__dirname, "..", "node_modules", "knip", "bin", "knip.js");
   if (!fs.existsSync(knip)) {
     add("冗余代码检查", "knip 未安装 (npm install)", "warn");
     return;
   }
-  const result = exec(`"${knip}" --reporter compact`);
+  const result = exec(`"${process.execPath}" "${knip}" --reporter compact`);
+  const looksLikeReport = /Unused (files|exports|dependencies)/.test(result.stdout) || result.stdout.trim() === "";
+  // knip 本身壞掉（例如缺少原生模組 oxc-parser）時，輸出是錯誤訊息而不是報告：先前會被顯示成「0 / ok」
+  if (result.code !== 0 && !looksLikeReport) {
+    add("冗余代码检查", "knip 執行失敗: " + result.stdout.trim().split("\n")[0].slice(0, 100), "warn");
+    return;
+  }
   const unusedFiles   = result.stdout.match(/Unused files \((\d+)\)/);
   const unusedExports = result.stdout.match(/Unused exports \((\d+)\)/);
   const unusedDeps    = result.stdout.match(/Unused dependencies \((\d+)\)/);
@@ -99,8 +122,9 @@ function checkUnused() {
 // 4. 构建状态
 // ---------------------------------------------------------------------------
 function checkBuild() {
-  const tsc = path.join(__dirname, "..", "node_modules", ".bin", "tsc");
-  const result = exec(`"${tsc}" -p tsconfig.json`);
+  const cmd = tscCommand("");
+  if (!cmd) { add("构建状态", "找不到 TypeScript（請先 npm install）", "error"); return; }
+  const result = exec(cmd);
   if (result.code === 0) {
     const outFile = path.join(__dirname, "..", "out", "extension.js");
     if (fs.existsSync(outFile)) {

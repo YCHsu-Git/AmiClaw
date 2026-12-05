@@ -10,6 +10,7 @@ import * as os from 'os';
 import { URL } from 'url';
 import { runDockerPython } from './DockerHelpers';
 import type { IToolProvider, ToolExecutionContext } from './IToolProvider';
+import { isCommandNotFound } from './cmdUtil';
 
 const TOOLS = new Set(['fetch_url','open_browser','http_request','browser_navigate','browser_screenshot','browser_script']);
 
@@ -161,7 +162,7 @@ export class NetworkProvider implements IToolProvider {
           if (tried >= cmds.length) { resolve('錯誤：找不到 Python'); return; }
           const c = cmds[tried++];
           (require('child_process') as typeof import('child_process')).exec(`${c} "${tmp}"`, { cwd: cwd||process.cwd(), timeout }, (_e, o, e) => {
-            if (_e && (_e as NodeJS.ErrnoException).code==='ENOENT') { tryNext(); return; }
+            if (isCommandNotFound(_e, e)) { tryNext(); return; }
             resolve(transform((o||e||'').trim()));
           });
         };

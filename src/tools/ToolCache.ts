@@ -27,6 +27,11 @@ export class ToolCache {
     this._map.delete(key);
   }
 
+  /** 刪除所有以 prefix 開頭的 key（例如寫入 / 改名 / 刪除檔案後清掉全部 `ld:` 目錄列表快取） */
+  public deletePrefix(prefix: string): void {
+    for (const k of [...this._map.keys()]) { if (k.startsWith(prefix)) { this._map.delete(k); } }
+  }
+
   public clear(): void {
     this._map.clear();
   }

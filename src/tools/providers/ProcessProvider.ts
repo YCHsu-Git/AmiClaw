@@ -10,6 +10,7 @@ import { runDockerPython, runDockerShell } from './DockerHelpers';
 import { _spawnTask } from './BackgroundProvider';
 import { resolveCommandShell } from './ShellResolver';
 import type { IToolProvider, ToolExecutionContext } from './IToolProvider';
+import { isCommandNotFound } from './cmdUtil';
 
 const TOOLS = new Set(['run_terminal', 'run_command', 'run_python']);
 
@@ -121,7 +122,7 @@ export class ProcessProvider implements IToolProvider {
           if (tried >= cmds.length) { resolve('錯誤：找不到 Python 執行環境，請確認已安裝 Python 3'); return; }
           const c = cmds[tried++];
           exec(`${c} "${tmpFile}"`, { cwd: wsRoot, timeout: 30000 }, (_err, stdout, stderr) => {
-            if (_err && (_err as NodeJS.ErrnoException).code === 'ENOENT') { tryNext(); return; }
+            if (isCommandNotFound(_err, stderr)) { tryNext(); return; }
             const out = (stdout || '') + (stderr ? (stdout ? '\n[stderr]\n' : '[stderr]\n') + stderr : '');
             resolve(out.trim() || '（無輸出）');
           });

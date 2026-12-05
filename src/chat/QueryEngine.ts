@@ -301,7 +301,7 @@ export class QueryEngine {
         const cfgDepth = vscode.workspace.getConfiguration('amiAiClaw');
         const digest = await buildWorkspaceDigest({
           depth,
-          maxTotalKb: Math.max(8, cfgDepth.get<number>('outlineMaxKb', 24)),
+          maxTotalKb: Math.max(8, depth === 'full' ? cfgDepth.get<number>('deepAnalysisMaxKb', 64) : cfgDepth.get<number>('outlineMaxKb', 24)),
           modelContextLength: this._modelContextLength,
           onProgress: (msg) => this._callbacks.postToWebview({ type: 'agentStepProgress', text: msg }),
         });

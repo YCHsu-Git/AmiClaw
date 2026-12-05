@@ -66,6 +66,16 @@
 - 行為變化需留意：(1) `run_command` 逾時（30 秒）不再自動背景化，長指令請用 `run_in_background`；(2) Stop 現在會立即中止底層請求（Ollama 端的生成也會停）；(3) ToDo 檔案任務現在真的會交給 Agent 執行，且需要聊天面板已開啟。
 - D 尚未處理：Team 的 Copilot orchestrator 缺依賴任務被靜默丟棄；Team 長時間執行時回呼仍於呼叫當下才讀 active session；排隊任務未記錄原 session；`workflow_run` 回傳的 prompt 要求 Worker 使用 Worker 沒有的 `spawn_worker` / `coordinator_done`（設計層面不一致）；webview 還原後按鈕監聽器遺失（innerHTML 快照）、`_userMsgCount` 重算、串流事件不帶 sessionId；`setInterval` 類洩漏中 `HeartbeatService` / `OutputChannel`；Ask 模式的 Stop 仍只靠旗標（未接 AbortSignal）。
 
+**階段 E（2026-12-06 已完成，尚未 commit）**：`tsc` 零錯誤；測試 40 項通過（新增 `src/webview/Inline.test.js` 4 項：行內程式碼 / 金額 / HTML 跳脫 / nonce，已加進 `npm test`）。
+- [x] **設定漂移**：新增宣告 `autoPilotClassifierModel`、`url`（標示 deprecated）、`whatsappAccessToken` / `whatsappPhoneNumberId` / `whatsappApiVersion`（scope: machine）、指令 `showMemoryPath`；`deepAnalysisMaxKb` 現在真的被讀取（`full` 用它、`outline` 用 `outlineMaxKb`）；`autoMemoryEnabled` 現在真的生效（關閉時不讀寫檔案型記憶、不抽取、不注入）；`waWhisper*` 尚未實作 → 標示 `deprecationMessage`；`/doctor` 改讀 `getOllamaUrls()`（先前讀不存在的 `ollamaUrls`，永遠顯示錯誤的 URL）
+- [x] **指令 / 快捷鍵 / 啟動**：需要參數或僅供除錯的指令（rename / delete / switchChatSession、`execFileCountShell`、`debugWriteMemory`）從指令面板隱藏；Ctrl+L 在側邊欄也生效；Ctrl+Shift+U 加 `editorTextFocus`（不再全域蓋掉「輸出」面板）；`activationEvents` 由 `*` 改為 `onStartupFinished`
+- [x] **洩漏**：`HeartbeatService.onTick` 不再把 disposable 累積進陣列；`deactivate()` 會 dispose 面板（flush 持久化）、停心跳、釋放共用 OutputChannel；`showFileCount` / `execFileCountShell` 共用單一 OutputChannel
+- [x] **檔案工具**：`replace_in_file` 改用 replacer function（`$&`、`$$` 不再被解讀）；`diff_files` 對大檔設上限（避免 O(m·n) LCS 卡死 extension host）；`list_dir` 快取在任何會改檔案系統的工具執行後清除（先前 key 格式對不上、只有 `delete_file` 會清）；Python 回退改用 `isCommandNotFound`（Windows 缺 `py` 時是結束碼 9009 而不是 ENOENT，先前根本不會試 `python`）
+- [x] **webview**：行內程式碼先抽出保護，`$DIR/$FILE`、`*.ts` 不再被當成數學 / 斜體；`$5 and $10` 不再被當數學；新增 `escAttr`，用量表 / 延遲圖 / 辯論標頭 / 搜尋結果 / 模型管理清單的動態內容全部跳脫；host 端模型名稱 `escapeHtml`、`sendKey` 以 `jsonForScript` 嵌入、CSP nonce 改用 `crypto.randomBytes`；非影子模式的「放棄 / 驗證」不再假裝有作用（明確提示「已寫入磁碟、不會還原」）；新增 `taskUpdate`（Coordinator 任務清單）與 `autoPilotDenied` 的 handler；slash 指令改為「完全相等或指令＋空白＋參數」（先前前綴比對把 `/wait …` 攔成 `/wa`），並真正傳送指令參數、host 解析 `workflow list|save|run|delete`（先前整個 `/workflow` 是死的）
+- [x] **工具鏈 / 倉庫衛生**：`scripts/health-check.js` 改為直接以 node 執行 `typescript/lib/tsc.js`，tsc 或 knip 本身壞掉時會誠實回報，不再顯示「0 錯誤 / ok」（目前 knip 因缺 `oxc-parser` 原生模組回報警告，需在 Windows 上重新 `npm install`）；移除 3 個 0 byte 追蹤檔；`tools/decode_atlascode.py`（解密並印出 VS Code 內的 Jira token）改為不追蹤並加入 `.gitignore`（本機檔案保留）；`scripts/auto_cleanup_todo.py` 刪除 `- [x]` 行前先備份 `ToDo.md.bak`；`.gitignore` 補 `task_history.json`、`.amiclaw/pending_diff.patch`
+- 行為變化需留意：(1) 啟動事件改為 `onStartupFinished`（略晚於 VS Code 啟動，不再阻塞）；(2) `autoMemoryEnabled=false` 現在會完全停用檔案型記憶；(3) `/workflow …` 指令現在可用。
+- E 刻意未做（需你決定）：① `_waLastFinalText` 從未被賦值，所以「WhatsApp 觸發後自動回覆最終結果」整段是死碼——啟用它會改變 WA 行為（可能與模型自己呼叫 `whatsapp_send` 重複），故未動；② `HistoryCompactor` / `MicroCompactor` / `TokenBudgetManager` 死碼模組（R2-E：直接替換前需先修 boundary / system prompt 保留 / toolName 對映等，建議維持現狀或整個移除）；③ knip 需要重新安裝依賴才能跑（`npm install`，我這邊環境沒有 npm）；④ 倉庫內舊 `.bak` / `archive/` 的清理。
+
 ---
 
 ## 總覽：為什麼 claw 會失憶（根因摘要）

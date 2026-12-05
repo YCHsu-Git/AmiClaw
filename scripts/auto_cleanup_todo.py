@@ -34,6 +34,11 @@ def cleanup_todo():
             continue 
         new_lines.append(line)
 
+    # 先備份：此腳本會「直接刪除」所有 `- [x]` 行，ToDo.md 若用 [x] 記錄修復進度，一旦誤跑就無法復原
+    if removed_count > 0:
+        with open(TODO_FILE + ".bak", "w", encoding="utf-8") as bak:
+            bak.writelines(lines)
+
     with open(TODO_FILE, "w", encoding="utf-8") as f:
         f.writelines(new_lines)
 

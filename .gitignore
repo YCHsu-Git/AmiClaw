@@ -11,3 +11,11 @@ nul
 
 # local editor settings (contain API keys / personal endpoints)
 .vscode/settings.json
+
+# credential-dumping one-off helper (decrypts VS Code secret storage) — keep local only
+tools/decode_atlascode.py
+
+# agent / script runtime artifacts
+.amiclaw/pending_diff.patch
+/task_history.json
+ToDo.md.bak

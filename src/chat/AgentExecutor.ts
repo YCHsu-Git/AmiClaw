@@ -1042,7 +1042,8 @@ export class AgentExecutor {
         if (!_smallCtx && depth !== 'file') {
           const digest = await buildWorkspaceDigest({
             depth,
-            maxTotalKb: Math.max(8, cfgAuto.get<number>('outlineMaxKb', 24)),
+            // full 與 outline 用各自的容量上限（deepAnalysisMaxKb 先前完全沒被讀取，tooltip 宣稱它保護 full 模式是假的）
+            maxTotalKb: Math.max(8, depth === 'full' ? cfgAuto.get<number>('deepAnalysisMaxKb', 64) : cfgAuto.get<number>('outlineMaxKb', 24)),
             modelContextLength: this._modelContextLength,
             onProgress: (msg) => this._callbacks.postToWebview({ type: 'agentStepProgress', text: msg }),
           });

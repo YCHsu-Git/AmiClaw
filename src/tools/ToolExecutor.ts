@@ -307,7 +307,27 @@ export class ToolExecutor {
    * Transitional dispatcher: handlers own validation, classification, summaries,
    * and execution telemetry while providers continue to own their mature I/O code.
    */
+  /** 會改變檔案系統內容的工具：執行後必須清掉 list_dir 的目錄列表快取（先前只有 delete_file 會清，且 key 格式還對不上，寫入 / 改名後 30 秒內列表是舊的） */
+  private static readonly DIR_MUTATING_TOOLS = new Set([
+    'write_file', 'replace_in_file', 'insert_in_file', 'replace_all_in_file', 'batch_replace',
+    'rename_file', 'copy_file', 'delete_file', 'create_dir', 'todo_write', 'memory_write',
+    'run_command', 'run_terminal', 'run_python', 'run_in_background', 'git_commit', 'lint_fix', 'generate_docs', 'organize_photos',
+  ]);
+
   private async _dispatchProviderViaHandler(
+    name: string,
+    args: Record<string, unknown>,
+    ctx: ToolExecutionContext,
+    provider: IToolProvider,
+  ): Promise<string> {
+    try {
+      return await this._dispatchProviderViaHandlerInner(name, args, ctx, provider);
+    } finally {
+      if (ToolExecutor.DIR_MUTATING_TOOLS.has(name)) { this._cache.deletePrefix('ld:'); }
+    }
+  }
+
+  private async _dispatchProviderViaHandlerInner(
     name: string,
     args: Record<string, unknown>,
     ctx: ToolExecutionContext,

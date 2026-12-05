@@ -20,7 +20,7 @@
     "package": "node -e \"require('fs').mkdirSync('./dist',{recursive:true})\" && npx vsce package --out ./dist/amiclaw.vsix",
     "check:unused": "knip",
     "health": "node scripts/health-check.js",
-    "test": "npm run compile && node --test src/webview/WebviewRenderer.test.js src/services/TaskHistory.test.js src/autopilot/AutoPilotPolicy.test.js src/chat/Amnesia.test.js src/Reliability.test.js",
+    "test": "npm run compile && node --test src/webview/WebviewRenderer.test.js src/services/TaskHistory.test.js src/autopilot/AutoPilotPolicy.test.js src/chat/Amnesia.test.js src/Reliability.test.js src/webview/Inline.test.js",
     "test:webview": "npm run compile && node --test src/webview/WebviewRenderer.test.js"
   },
   "devDependencies": {
@@ -35,7 +35,7 @@
     "@whiskeysockets/baileys": "^6.7.18",
     "qrcode": "^1.5.4"
   },
-  "activationEvents": ["*"],
+  "activationEvents": ["onStartupFinished"],
   "contributes": {
     "viewsContainers": {
       "activitybar": [
@@ -119,6 +119,10 @@
       }
       ,
       {
+        "command": "amiAiClaw.showMemoryPath",
+        "title": "AmiClaw: 顯示記憶資料夾路徑"
+      },
+      {
         "command": "amiAiClaw.debugWriteMemory",
         "title": "AmiClaw: Debug Write MEMORY.md"
       }
@@ -149,7 +153,7 @@
         "command": "amiAiClaw.focusInput",
         "key": "ctrl+l",
         "mac": "cmd+l",
-        "when": "activeWebviewPanelId == 'amiAiClaw.chat'"
+        "when": "activeWebviewPanelId == 'amiAiClaw.chat' || focusedView == 'amiAiClaw.openChat'"
       },
       {
         "command": "amiAiClaw.jira",
@@ -159,10 +163,18 @@
       {
         "command": "amiAiClaw.uefiCodeReview",
         "key": "ctrl+shift+u",
-        "mac": "cmd+shift+u"
+        "mac": "cmd+shift+u",
+        "when": "editorTextFocus"
       }
     ],
     "menus": {
+      "commandPalette": [
+        { "command": "amiAiClaw.renameChatSession", "when": "false" },
+        { "command": "amiAiClaw.deleteChatSession", "when": "false" },
+        { "command": "amiAiClaw.switchChatSession", "when": "false" },
+        { "command": "amiAiClaw.execFileCountShell", "when": "false" },
+        { "command": "amiAiClaw.debugWriteMemory", "when": "false" }
+      ],
       "explorer/context": [
         {
           "command": "amiAiClaw.sendToChat",
@@ -200,6 +212,35 @@
         "id": "amiAiClaw",
         "title": "AmiClaw",
         "properties": {
+          "amiAiClaw.autoPilotClassifierModel": {
+            "type": "string",
+            "default": "",
+            "description": "AutoPilot 分類器使用的模型（格式同 amiAiClaw.model）。留空表示沿用 amiAiClaw.model。建議使用較小、較快的模型。"
+          },
+          "amiAiClaw.url": {
+            "type": "string",
+            "default": "http://localhost:11434",
+            "deprecationMessage": "請改用 amiAiClaw.urls（可設定多台伺服器）。此設定僅在 urls 為空時作為後備。",
+            "description": "（舊版）單一 Ollama 伺服器 URL。"
+          },
+          "amiAiClaw.whatsappAccessToken": {
+            "type": "string",
+            "default": "",
+            "scope": "machine",
+            "description": "WhatsApp Business Cloud API 的 access token（僅供 whatsapp_send_template 等官方 API 工具使用）。若已用 whatsapp_connect 掃描 QR Code 綁定則不需要。"
+          },
+          "amiAiClaw.whatsappPhoneNumberId": {
+            "type": "string",
+            "default": "",
+            "scope": "machine",
+            "description": "WhatsApp Business Cloud API 的 Phone Number ID（Meta 商業管理平台）。"
+          },
+          "amiAiClaw.whatsappApiVersion": {
+            "type": "string",
+            "default": "v20.0",
+            "scope": "machine",
+            "description": "WhatsApp Business Cloud API 版本。"
+          },
           "amiAiClaw.urls": {
             "type": "array",
             "items": { "type": "string" },
@@ -392,16 +433,19 @@
             "description": "WhatsApp 觸發 Agent 時使用的模型。支援 Ollama（如 qwen2.5:14b）、GitHub Copilot（如 copilot::gpt-4o）、OpenAI 相容（如 openai::http://host:port||modelname）。空白表示使用目前 UI 選擇的模型（amiAiClaw.model）。"
           },
           "amiAiClaw.waWhisperModel": {
+            "deprecationMessage": "語音轉文字功能尚未實作，此設定目前沒有作用。",
             "type": "string",
             "default": "whisper-1",
             "description": "WhatsApp 語音訊息轉文字使用的 Whisper 模型名。須在 OpenAI 相容 /v1/audio/transcriptions 端點可用。"
           },
           "amiAiClaw.waWhisperBaseUrl": {
+            "deprecationMessage": "語音轉文字功能尚未實作，此設定目前沒有作用。",
             "type": "string",
             "default": "",
             "description": "Whisper API baseUrl（含 scheme，如 http://localhost:11434 或 https://api.openai.com/v1）。白空 = 不启用語音轉文字。"
           },
           "amiAiClaw.waWhisperApiKey": {
+            "deprecationMessage": "語音轉文字功能尚未實作，此設定目前沒有作用。",
             "type": "string",
             "default": "",
             "description": "Whisper API Bearer Token（本地 Ollama 留空即可）。"

@@ -327,7 +327,8 @@ export class FileSystemProvider implements IToolProvider {
     const original = Buffer.from(await vscode.workspace.fs.readFile(vscode.Uri.file(fpath))).toString('utf8');
     const oldStr = args.old_str as string; const newStr = (args.new_str as string) ?? '';
     if (!original.includes(oldStr)) return `錯誤：在 ${fpath} 中找不到指定的字串`;
-    const after = original.replace(oldStr, newStr);
+    // 用 replacer function：字串形式的 replacement 會解讀 `$&`、`$$`、`$1` 等特殊樣式，會悄悄改寫程式碼（例如 shell / regex 裡的 `$&`）
+    const after = original.replace(oldStr, () => newStr);
     const diff: ToolPermissionDiff = { filePath: fpath, before: original, after, mode: 'replace', oldStr, newStr };
     if (!await ctx.requestPermission('write', `編輯檔案: ${path.basename(fpath)}`, 'replace_in_file', diff)) return '使用者已拒絕編輯操作';
     await vscode.workspace.fs.writeFile(vscode.Uri.file(fpath), Buffer.from(after, 'utf8'));
@@ -520,6 +521,10 @@ export class FileSystemProvider implements IToolProvider {
       const [bytesA, bytesB] = await Promise.all([vscode.workspace.fs.readFile(vscode.Uri.file(dfA)), vscode.workspace.fs.readFile(vscode.Uri.file(dfB))]);
       const linesA = Buffer.from(bytesA).toString('utf8').split('\n');
       const linesB = Buffer.from(bytesB).toString('utf8').split('\n');
+      // computeUnifiedDiff 是 O(m·n) 的 LCS：對大檔直接執行會吃掉記憶體 / 卡死 extension host
+      if (linesA.length * linesB.length > 16_000_000) {
+        return `diff_files：檔案太大（${linesA.length} × ${linesB.length} 行），無法在擴充主機內比對。請改用 run_command 執行 git diff --no-index 或 diff。`;
+      }
       const diff = computeUnifiedDiff(linesA, linesB, path.relative(ctx.wsRoot, dfA), path.relative(ctx.wsRoot, dfB), Number(args.context) || 3);
       return diff || '（兩個檔案完全相同）';
     } catch(e) { return `diff_files 錯誤: ${e}`; }

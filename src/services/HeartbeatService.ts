@@ -84,9 +84,9 @@ export class HeartbeatService implements vscode.Disposable {
    */
   public onTick(callback: () => void): vscode.Disposable {
     this._subscribers.add(callback);
-    const disposable = { dispose: () => { this._subscribers.delete(callback); } };
-    this._disposables.push(disposable);
-    return disposable;
+    // 不再把 disposable 累積到 _disposables：每個面板每次建構都會訂閱，那個陣列只增不減（洩漏）；
+    // 取消訂閱由呼叫端持有的 disposable 負責，singleton.dispose() 另外會 clear 全部 subscribers
+    return { dispose: () => { this._subscribers.delete(callback); } };
   }
 
   /** Broadcasts a heartbeat signal (including agent status) to the provided Webview panel. */

@@ -576,7 +576,7 @@ export class OllamaChatPanel {
     // Eager-load LTM from file so first request never uses stale globalState
     void (async () => {
       try {
-        const fileLtm = await memdir.readMemoryIndex();
+        const fileLtm = vscode.workspace.getConfiguration('amiAiClaw').get<boolean>('autoMemoryEnabled', true) === false ? '' : await memdir.readMemoryIndex();
         this._ltmCache = fileLtm.trim()
           ? fileLtm
           : (this._context.globalState.get<string>('amiAiClaw.longTermMemory') ?? '');
@@ -853,11 +853,13 @@ export class OllamaChatPanel {
             break;
           case 'slashCommand': {
             const sc = String(message.cmd ?? '').trim();
-            switch (sc) {
+            // webview 送來的 cmd 可能含子指令（'workflow list' / 'workflow save'…）：先前 switch 只比對精確字串 'workflow'，
+            // 所有 /workflow 子指令都落到「未知指令」，而且 args 也被忽略
+            switch (sc.startsWith('workflow') ? 'workflow' : sc) {
               case 'doctor': {
                 // 診斷：列出連線狀態、可用模型數、工具數
                 const cfgSC = vscode.workspace.getConfiguration('amiAiClaw');
-                const urlSC = (cfgSC.get<string[]>('ollamaUrls') ?? [cfgSC.get<string>('url') ?? 'http://localhost:11434'])[0];
+                const urlSC = getOllamaUrls(cfgSC)[0] ?? 'http://localhost:11434'; // 先前讀不存在的 `ollamaUrls`，/doctor 永遠顯示錯誤的 URL
                 const modelSC = cfgSC.get<string>('model') ?? '（未設定）';
                 const toolCount = 60; // ToolRegistry 常數
                 const lines = [
@@ -899,7 +901,7 @@ export class OllamaChatPanel {
               case 'workflow': {
                 // /workflow list | save <name> | run <name> | delete <name>
                 const { listWorkflows, saveWorkflow, loadWorkflow, deleteWorkflow, buildWorkflowCoordinatorPrompt } = await import('./services/WorkflowEngine');
-                const parts = sc === 'workflow' ? [] : message.args as string[] ?? [];
+                const parts = [...sc.split(/\s+/).slice(1), ...((message.args as string[] | undefined) ?? [])];
                 const sub = parts[0] ?? 'list';
                 if (sub === 'list') {
                   const wfs = await listWorkflows();
@@ -1686,6 +1688,7 @@ ${historyText}
       // 解析 JSON array 後寫入 `.amiclaw/memory/*.md` + 更新 MEMORY.md 索引。
       // 失敗時 extractMemories 內部會 fallback 成快照寫檔。
       try {
+        if (vscode.workspace.getConfiguration('amiAiClaw').get<boolean>('autoMemoryEnabled', true) === false) { throw new Error('autoMemoryEnabled=false'); }
         const extractor = await import('./services/extractMemories/extractMemories');
         const caller: import('./services/extractMemories/extractMemories').MemoryExtractCaller = {
           extract: async ({ sourceText, extractPrompt }) => {
@@ -1735,7 +1738,7 @@ ${historyText}
   private async saveLongTermMemory(text: string): Promise<void> {
     this._ltmCache = text;  // keep in-memory cache in sync immediately
     try {
-      await memdir.saveMemoryIndex(text);
+      if (vscode.workspace.getConfiguration('amiAiClaw').get<boolean>('autoMemoryEnabled', true) !== false) { await memdir.saveMemoryIndex(text); }
     } catch (e) {
       OllamaChatPanel.log('saveMemoryIndex error: ' + (e instanceof Error ? e.message : String(e)));
     }

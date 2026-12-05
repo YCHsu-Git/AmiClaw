@@ -6,6 +6,7 @@ const exec = promisify(nodeExec);
 import { OllamaChatPanel } from './ollama-chat';
 import { setAutoPilotActive, setAutoPilotEnabledBySetting } from './autopilot';
 import { ToDoManager } from './services/ToDoManager';
+import { HeartbeatService } from './services/HeartbeatService';
 
 interface ChatSessionInfo { id: string; title: string; }
 
@@ -614,7 +615,7 @@ export function activate(context: vscode.ExtensionContext) {
         const uris = await vscode.workspace.findFiles('**/*', exclude);
         const count = uris.length;
         const msg = `Workspace file count: ${count.toLocaleString()} (excludes node_modules, .git, dist, out)`;
-        const chan = vscode.window.createOutputChannel('AmiClaw');
+        const chan = getSharedOutput();
         chan.appendLine(msg);
         chan.show(true);
         vscode.window.showInformationMessage(msg);
@@ -643,7 +644,7 @@ export function activate(context: vscode.ExtensionContext) {
           cmd = `sh -c "ls -R '${root.replace(/'/g, "'\\''")}' | wc -l"`;
         }
 
-        const oc = vscode.window.createOutputChannel('AmiClaw');
+        const oc = getSharedOutput();
         oc.appendLine(`Running: ${cmd}`);
         oc.show(true);
         try {
@@ -675,4 +676,16 @@ export function activate(context: vscode.ExtensionContext) {
   );
 }
 
-export function deactivate() {}
+/** 共用的 'AmiClaw' OutputChannel：先前每次執行指令都新建一個，面板清單裡會堆出一堆同名頻道 */
+let _sharedOutput: vscode.OutputChannel | undefined;
+function getSharedOutput(): vscode.OutputChannel {
+  if (!_sharedOutput) { _sharedOutput = vscode.window.createOutputChannel('AmiClaw'); }
+  return _sharedOutput;
+}
+
+export function deactivate() {
+  // 停用 / 關閉 VS Code 時：把還在 debounce 中的對話與 Agent 訊息立即寫出（dispose 內會 flush），並停止心跳計時器
+  try { OllamaChatPanel.currentPanel?.dispose(); } catch { /* ignore */ }
+  try { HeartbeatService.getInstance().stop(); } catch { /* ignore */ }
+  try { _sharedOutput?.dispose(); } catch { /* ignore */ }
+}

@@ -1,6 +1,7 @@
 import { scanMemoryFiles } from './memoryScan';
 import * as fs from 'fs/promises';
 import * as path from 'path';
+import * as vscode from 'vscode';
 
 export interface SelectedMemory { path: string; excerpt: string; mtimeMs: number }
 
@@ -38,6 +39,8 @@ export function tokenizeQuery(query: string): string[] {
  * (舊版把「3 天內修改過」當成分數，導致完全不相關的新檔案也會被注入)。
  */
 export async function findRelevantMemories(query: string, max = 5): Promise<SelectedMemory[]> {
+  // amiAiClaw.autoMemoryEnabled = false：不使用檔案型記憶（先前此設定宣告了但完全沒有被讀取）
+  if (vscode.workspace.getConfiguration('amiAiClaw').get<boolean>('autoMemoryEnabled', true) === false) return [];
   const headers = (await scanMemoryFiles(200)).filter(h => isTopicMemoryFile(h.path));
   if (!query || headers.length === 0) return [];
   const tokens = tokenizeQuery(query);

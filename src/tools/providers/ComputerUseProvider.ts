@@ -7,6 +7,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { exec } from 'child_process';
 import type { IToolProvider, ToolExecutionContext } from './IToolProvider';
+import { isCommandNotFound } from './cmdUtil';
 
 const TOOLS = new Set([
   'computer_screenshot',
@@ -56,7 +57,7 @@ export class ComputerUseProvider implements IToolProvider {
         }
         const c = cmds[tried++];
         exec(`${c} "${tmpFile}"`, { timeout: 20_000 }, (err, stdout, stderr) => {
-          if (err && (err as NodeJS.ErrnoException).code === 'ENOENT') { tryNext(); return; }
+          if (isCommandNotFound(err, stderr)) { tryNext(); return; }
           _cleanup(tmpFile);
           const out = (stdout || '').trim();
           const err2 = (stderr || '').trim();

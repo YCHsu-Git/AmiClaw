@@ -3,15 +3,27 @@
 // WebviewRenderer — extracted from OllamaChatPanel.getHtmlForWebview
 // Sonnet refactor: Priority-1 split (pure HTML/CSS/JS, no side-effects)
 import * as vscode from 'vscode';
+import * as crypto from 'crypto';
 
-function getNonce(): string { return Math.random().toString(36).substring(2, 15); }
+// CSP nonce 必須不可預測：Math.random 不是密碼學安全的亂數
+function getNonce(): string { return crypto.randomBytes(16).toString('hex'); }
+
+/** 設定值（模型名稱等）放進 HTML 屬性 / 文字節點前必須跳脫 */
+function escapeHtml(s: string): string {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+/** 嵌入 <script> 的 JSON：`</script>` 或 `<!--` 會提前結束 script 區塊，把 `<` 轉成 \u003c */
+function jsonForScript(v: unknown): string {
+    return JSON.stringify(v).replace(/</g, '\\u003c');
+}
 
 export function getHtmlForWebview(_webview: vscode.Webview): string {
     const nonce = getNonce();
     const cfg = vscode.workspace.getConfiguration('amiAiClaw');
     const defaultModel = cfg.get<string>('model') ?? '';
     const models = cfg.get<string[]>('models') ?? (defaultModel ? [defaultModel] : []);
-    const optionsHtml = models.map(m => `<option value="${m}" ${m === defaultModel ? 'selected' : ''}>${m}</option>`).join('');
+    const optionsHtml = models.map(m => `<option value="${escapeHtml(m)}" ${m === defaultModel ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('');
     const sendKey = cfg.get<string>('sendKey') ?? 'Enter';
 
     return `<!doctype html>
@@ -891,7 +903,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       function uiConfirm(message) { return uiDialog(message, {}); }
       function uiPrompt(message, defaultValue) { return uiDialog(message, { input: true, defaultValue: defaultValue }); }
       function uiChoose(message, buttons) { return uiDialog(message, { buttons: buttons }); }
-      var cfgSendKey = ${JSON.stringify(sendKey)};
+      var cfgSendKey = ${jsonForScript(sendKey)};
 
       // ── Debug Console ──────
       window._debugLog = window._debugLog || [];
@@ -1179,6 +1191,14 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
             if (statusBar && typeof msg.text === 'string') { statusBar.textContent = msg.text; }
           }
           else if (msg.type === 'agentTodoUpdate') { renderAgentTodos(msg.todos); }
+          // Coordinator 的任務清單：host 一直在送 taskUpdate，但 webview 沒有 handler，使用者看不到任務進度
+          else if (msg.type === 'taskUpdate' && Array.isArray(msg.tasks)) {
+            renderAgentTodos(msg.tasks.map(function(t, i) {
+              return { id: i + 1, text: '[' + (t.status || '') + '] ' + (t.description || t.id || ''), done: t.status === 'completed' };
+            }));
+          }
+          // AutoPilot 拒絕工具時先前使用者完全看不到提示，只覺得 agent 莫名其妙停下
+          else if (msg.type === 'autoPilotDenied') { appendMessage('assistant', '🛡️ AutoPilot 已拒絕執行 ' + (msg.tool || '工具') + '：' + (msg.reason || '未提供原因')); }
           else if (msg.type === 'shadowStateUpdate') {
             _shadowSessionActive = (msg.state && msg.state.status !== 'idle' && msg.state.status !== 'committed' && msg.state.status !== 'rolled_back');
             renderShadowPanel(msg.state);
@@ -1369,7 +1389,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
               var titleLabel = r.title;
               for (var si = 0; si < _chatSessions.length; si++) { if (_chatSessions[si].id === r.sessionId) { titleLabel = _chatSessions[si].title || r.sessionId; break; } }
               var row = document.createElement('div'); row.className = 'search-hit';
-              row.innerHTML = '<div class="search-hit-title">' + titleLabel + '</div><div class="search-hit-snippet">' + r.snippet.replace(/</g,'&lt;') + '</div>';
+              row.innerHTML = '<div class="search-hit-title">' + escHtml(titleLabel) + '</div><div class="search-hit-snippet">' + escHtml(r.snippet) + '</div>';
               row.addEventListener('click', function() {
                 switchChatSession(r.sessionId);
                 if (chatSearchBar) chatSearchBar.style.display = 'none';
@@ -1931,7 +1951,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         items[_slashActive].scrollIntoView({ block: 'nearest' });
       }
 
-      function execSlashCommand(cmd) {
+      function execSlashCommand(cmd, argText) {
         hideSlashPopup();
         prompt.value = ''; resizePrompt();
         if (cmd === '/memory') { var mb = document.getElementById('memBtn'); if (mb) mb.click(); return; }
@@ -1950,16 +1970,18 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         if (cmd === '/photos') { var _pb = document.getElementById('organizePhotosBtn'); if (_pb) _pb.click(); return; }
         if (cmd === '/wa') { appendMessage('user', '/wa'); vscode.postMessage({ type: 'slashCommand', cmd: 'wa' }); return; }
         // 其餘由 extension host 處理
-        vscode.postMessage({ type: 'slashCommand', cmd: cmd.replace(/^\\//, ''), sessionId: _activeChatSessionId });
+        // 一併送出使用者在指令後面輸入的參數（例如 /workflow save 我的流程）：先前只送指令名稱，參數全部遺失
+        var _slashArgs = argText ? String(argText).split(/\\s+/).filter(function(a) { return a.length > 0; }) : [];
+        vscode.postMessage({ type: 'slashCommand', cmd: cmd.replace(/^\\//, ''), args: _slashArgs, sessionId: _activeChatSessionId });
       }
 
       /** 在 doSend 最前面攔截 slash command */
       function tryHandleSlash(text) {
         if (!text.startsWith('/')) return false;
         var t = text.trim();
-        var matched = _slashCmds.find(function(c) { return c.cmd === t; })
-          || _slashCmds.filter(function(c) { return t.indexOf(c.cmd) === 0; }).sort(function(a, b) { return b.cmd.length - a.cmd.length; })[0];
-        if (matched) { execSlashCommand(matched.cmd); return true; }
+        // 只接受「完全相等」或「指令 + 空白 + 參數」：先前用前綴比對，/wait、/history-of-x 這類一般提問或路徑會被攔成 /wa、/history
+        var matched = _slashCmds.filter(function(c) { return t === c.cmd || t.indexOf(c.cmd + ' ') === 0; }).sort(function(a, b) { return b.cmd.length - a.cmd.length; })[0];
+        if (matched) { execSlashCommand(matched.cmd, t.slice(matched.cmd.length).trim()); return true; }
         return false;
       }
 
@@ -2218,23 +2240,28 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       // ── 訊息 ─────────────────────────────────────────────────────────────
       // -- Markdown 渲染工具函式 -------------------------------------------
       function escHtml(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+      // 放進 HTML 屬性（title="..." / data-x="..."）用：另外跳脫雙引號與單引號
+      function escAttr(s) { return escHtml(s).replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
       function renderInline(txt) {
         // 先跳脫 HTML，再套用 inline 語法
         txt = escHtml(txt);
+        // 先把行內程式碼（反引號包住的片段）抽出並以佔位符保護：內容不可再被當成數學 / 粗體 / 斜體處理。
+        // 先前最後才處理反引號，指令中的 $DIR/$FILE 會被當成數學、*.ts 會被套斜體，使用者看到的指令與實際內容不同。
+        var BTCK0 = String.fromCharCode(96);
+        var _codes = [];
+        var btRe0 = new RegExp(BTCK0 + '([^' + BTCK0 + '\\n]+?)' + BTCK0, 'g');
+        txt = txt.replace(btRe0, function(_, c) { _codes.push(c); return '\\x02' + (_codes.length - 1) + '\\x03'; });
         // $$...$$ → 行內數學（保護，避免後面 $...$ 匹配）
-        var PH = '\x02';
         txt = txt.replace(/\\$\\$([^$\\n]+?)\\$\\$/g, function(_,m){ return '<code class="math-inline">'+m+'</code>'; });
-        // $...$ → 行內數學
-        txt = txt.replace(/\\$([^$\\n]{1,80}?)\\$/g, function(_,m){ return '<code class="math-inline">'+m+'</code>'; });
+        // $...$ → 行內數學：開頭 / 結尾不可是空白（"$5 and $10" 這類金額不是數學）
+        txt = txt.replace(/\\$(?!\\s)([^$\\n]{1,80}?)(?<!\\s)\\$/g, function(_,m){ return '<code class="math-inline">'+m+'</code>'; });
         // **bold**
         txt = txt.replace(/\\*\\*([^*\\n]+?)\\*\\*/g, '<strong>$1</strong>');
         txt = txt.replace(/__([^_\\n]+?)__/g, '<strong>$1</strong>');
         // *italic*  (skip *** and **)
         txt = txt.replace(/(?<!\\*)\\*([^*\\n]+?)\\*(?!\\*)/g, '<em>$1</em>');
-        // inline code (backtick)
-        var BTCK = String.fromCharCode(96);
-        var btRe = new RegExp(BTCK + '([^' + BTCK + '\\n]+?)' + BTCK, 'g');
-        txt = txt.replace(btRe, function(_,c){ return '<code>'+c+'</code>'; });
+        // 還原 inline code（內容已在上方 escHtml 過）
+        txt = txt.replace(/\\x02(\\d+)\\x03/g, function(_, i){ return '<code>' + _codes[Number(i)] + '</code>'; });
         return txt;
       }
       function renderMdTable(tblLines) {
@@ -3093,7 +3120,14 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
             e.stopPropagation();
             if (_shadowSessionActive) {
               vscode.postMessage({ type: shadowMsgType });
+            } else if (shadowMsgType === 'shadowVerify') {
+              // 非影子模式沒有可驗證的暫存區：先前這顆按鈕完全沒有反應
+              appendMessage('assistant', '目前不是影子模式，沒有暫存區可驗證。檔案已直接寫入工作區。');
             } else if (regularAction === 'clear') {
+              if (shadowMsgType === 'shadowReject') {
+                // 先前「✕ 放棄」只清掉清單，看起來像是還原了，實際上檔案早已寫入磁碟
+                appendMessage('assistant', '⚠️ 目前不是影子模式：這些修改已經寫入磁碟，「放棄」只會清除清單，不會還原檔案。如需還原請使用 git（例如 git checkout -- <檔案>）。');
+              }
               _fileMods = [];
               renderFileMods();
               var panel = document.getElementById('shadowPanel');
@@ -3376,14 +3410,14 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         if (gameType === 'team-discussion') {
           // N-model discussion: show all members as a list
           var memberTags = Object.keys(_speakerLabels).sort(function(a,b){return Number(a)-Number(b);}).map(function(k) {
-            return '<span style="color:' + (_speakerColors[k] || colorA) + '">' + _speakerLabels[k] + '</span>';
+            return '<span style="color:' + (_speakerColors[k] || colorA) + '">' + escHtml(_speakerLabels[k]) + '</span>';
           });
           hdr.innerHTML = '\uD83D\uDCAC \u8a0e\u8ad6\u6a21\u5f0f\uff1a' + memberTags.join(' \u00B7 ');
         } else {
-          var tagA = '<span style="color:' + colorA + '">' + labelA + '</span>';
-          var tagB = '<span style="color:' + colorB + '">' + labelB + '</span>';
-          var tagJ = labelJ ? ' &#x00B7; <span style="color:' + colorJ + '">[' + labelJ + ' \u88c1\u5244]</span>' : '';
-          var gameTag = (gameType && gameType !== 'discussion' && gameType !== 'generic') ? ' <span style="opacity:0.55;font-size:0.9em">[' + gameType + ']</span>' : '';
+          var tagA = '<span style="color:' + colorA + '">' + escHtml(labelA) + '</span>';
+          var tagB = '<span style="color:' + colorB + '">' + escHtml(labelB) + '</span>';
+          var tagJ = labelJ ? ' &#x00B7; <span style="color:' + colorJ + '">[' + escHtml(labelJ) + ' \u88c1\u5244]</span>' : '';
+          var gameTag = (gameType && gameType !== 'discussion' && gameType !== 'generic') ? ' <span style="opacity:0.55;font-size:0.9em">[' + escHtml(gameType) + ']</span>' : '';
           hdr.innerHTML = '\u2694\ufe0f \u5c0d\u8a71\u6a21\u5f0f\uff1a' + tagA + ' vs ' + tagB + tagJ + gameTag;
         }
         chat.appendChild(hdr); chat.scrollTop = chat.scrollHeight;
@@ -3399,7 +3433,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         bub.style.borderLeft = '3px solid ' + color;
         var h = document.createElement('div'); h.className = 'debate-turn-header';
         h.style.color = color;
-        h.innerHTML = roleIcon + ' <strong>' + label + '</strong>' + (round >= 0 ? ' <span style="opacity:0.5;font-weight:normal">\u7b2c ' + (round + 1) + ' \u8f2a</span>' : '');
+        h.innerHTML = roleIcon + ' <strong>' + escHtml(label) + '</strong>' + (round >= 0 ? ' <span style="opacity:0.5;font-weight:normal">\u7b2c ' + (round + 1) + ' \u8f2a</span>' : '');
         var boardNode = document.createElement('pre'); boardNode.className = 'debate-board'; boardNode.style.display = 'none';
         var body = document.createElement('div'); body.className = 'debate-turn-body';
         bub.appendChild(h); bub.appendChild(boardNode); bub.appendChild(body); node.appendChild(bub);
@@ -3588,7 +3622,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           totalTokens += v.tokens;
           var costStr = (v.costUsd > 0) ? formatCostUsd(v.costUsd) : (v.isCopilot ? 'sub' : '-');
           var cls = v.isCopilot ? ' class="usage-copilot"' : '';
-          html += '<tr' + cls + '><td>' + k + '</td><td>' + dispTokens + '</td><td>' + mult + '</td><td>' + costStr + '</td></tr>';
+          html += '<tr' + cls + '><td>' + escHtml(k) + '</td><td>' + dispTokens + '</td><td>' + mult + '</td><td>' + costStr + '</td></tr>';
         });
         if (keys.length > 1) { html += '<tr style="font-weight:600;border-top:1px solid rgba(128,128,128,0.3)"><td>合計' + sessionCost + '</td><td>' + totalTokens.toLocaleString() + '</td><td></td><td>' + (totalCostUsd > 0 ? formatCostUsd(totalCostUsd) : '-') + '</td></tr>'; }
         html += '</tbody></table>';
@@ -3615,7 +3649,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           var cls = v.isCopilot ? ' class="usage-copilot"' : '';
           var costStr = (v.costUsd > 0) ? formatCostUsd(v.costUsd) : (v.isCopilot ? 'sub' : '-');
           totalTokens += v.tokens||0; totalCalls += v.calls||0; totalTools += v.toolCalls||0; totalCost += v.costUsd||0;
-          html += '<tr' + cls + '><td>' + k + '</td><td>' + (v.tokens||0).toLocaleString() + '</td><td>' + (v.calls||0) + '</td><td>' + (v.toolCalls||0) + '</td><td>' + mult + '</td><td>' + costStr + '</td></tr>';
+          html += '<tr' + cls + '><td>' + escHtml(k) + '</td><td>' + (v.tokens||0).toLocaleString() + '</td><td>' + (v.calls||0) + '</td><td>' + (v.toolCalls||0) + '</td><td>' + mult + '</td><td>' + costStr + '</td></tr>';
         });
         if (keys.length > 1) {
           html += '<tr style="font-weight:600;border-top:1px solid rgba(128,128,128,0.3)"><td>\u5408\u8a08</td><td>' + totalTokens.toLocaleString() + '</td><td>' + totalCalls + '</td><td>' + totalTools + '</td><td></td><td>' + (totalCost > 0 ? formatCostUsd(totalCost) : '-') + '</td></tr>';
@@ -3641,7 +3675,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         Object.keys(byModel).sort(function(a,b){ return byModel[a].sum/byModel[a].count - byModel[b].sum/byModel[b].count; }).forEach(function(k) {
           var m = byModel[k]; var avg = Math.round(m.sum/m.count); var pct = maxAvg > 0 ? Math.round(avg/maxAvg*100) : 0;
           var color = avg < 3000 ? '#89d185' : avg < 10000 ? '#f7cc65' : '#f87070';
-          html += '<div class="latency-bar-row"><div class="latency-bar-label" title="' + k + '">' + k + '</div>' +
+          html += '<div class="latency-bar-row"><div class="latency-bar-label" title="' + escAttr(k) + '">' + escHtml(k) + '</div>' +
             '<div class="latency-bar-track"><div class="latency-bar-fill" style="width:' + pct + '%;background:' + color + '"></div></div>' +
             '<div class="latency-bar-val">' + (avg >= 1000 ? (avg/1000).toFixed(1)+'s' : avg+'ms') + '</div>' +
             '<div style="font-size:10px;opacity:0.5;flex-shrink:0">\xd7' + m.count + '</div>' +
@@ -3655,7 +3689,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         recent.forEach(function(e) {
           var h = rMax > 0 ? Math.max(2, Math.round(e.ms/rMax*32)) : 2;
           var c = e.ms < 3000 ? '#89d185' : e.ms < 10000 ? '#f7cc65' : '#f87070';
-          html += '<div title="' + e.model + ' ' + (e.ms >= 1000 ? (e.ms/1000).toFixed(1)+'s' : e.ms+'ms') + '" style="flex:1;height:' + h + 'px;background:' + c + ';border-radius:1px;min-width:2px;cursor:default"></div>';
+          html += '<div title="' + escAttr(e.model) + ' ' + (e.ms >= 1000 ? (e.ms/1000).toFixed(1)+'s' : e.ms+'ms') + '" style="flex:1;height:' + h + 'px;background:' + c + ';border-radius:1px;min-width:2px;cursor:default"></div>';
         });
         html += '</div>';
         wrap.innerHTML = html;
@@ -3690,15 +3724,15 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
         var html = '';
         _mgmtServers.forEach(function(srv) {
           if (_mgmtServers.length > 1) {
-            html += '<div style="font-size:10px;opacity:0.55;padding:2px 4px;margin-top:4px">' + srv.url + '</div>';
+            html += '<div style="font-size:10px;opacity:0.55;padding:2px 4px;margin-top:4px">' + escHtml(srv.url) + '</div>';
           }
           if (!srv.models || srv.models.length === 0) {
             html += '<div style="font-size:11px;opacity:0.45;padding:3px 6px">（無模型）</div>';
           } else {
             srv.models.forEach(function(m) {
               html += '<div class="mgmt-model-row">' +
-                '<span class="mgmt-model-name">' + m.replace(/</g,'&lt;').replace(/>/g,'&gt;') + '</span>' +
-                '<button class="mgmt-delete-btn" data-url="' + srv.url.replace(/"/g,'&quot;') + '" data-model="' + m.replace(/"/g,'&quot;') + '">&#x1F5D1; 刪除</button>' +
+                '<span class="mgmt-model-name">' + escHtml(m) + '</span>' +
+                '<button class="mgmt-delete-btn" data-url="' + escAttr(srv.url) + '" data-model="' + escAttr(m) + '">&#x1F5D1; 刪除</button>' +
                 '</div>';
             });
           }
