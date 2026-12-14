@@ -1,5 +1,7 @@
 import * as crypto from 'crypto';
 import * as http from 'http';
+import * as https from 'https';
+import * as os from 'os';
 import { APP_HTML, MANIFEST } from './app';
 
 /**
@@ -11,6 +13,27 @@ import { APP_HTML, MANIFEST } from './app';
  * - POST /api/logout           撤銷目前 token
  * 配對碼與 token 皆只儲存 SHA-256 雜湊，不保存明文。
  */
+export interface TlsOptions { cert: Buffer | string; key: Buffer | string; }
+
+/** 是否為 Tailscale 位址：IPv4 100.64.0.0/10，或 IPv6 fd7a:115c:a1e0::/48。 */
+export function isTailscaleAddress(addr: string | undefined): boolean {
+  if (!addr) { return false; }
+  const a = addr.startsWith('::ffff:') ? addr.slice(7) : addr;
+  const m = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(a);
+  if (m) { return Number(m[1]) === 100 && Number(m[2]) >= 64 && Number(m[2]) <= 127; }
+  return a.toLowerCase().startsWith('fd7a:115c:a1e0:');
+}
+
+/** 找出本機 Tailscale 網卡的 IPv4 位址；找不到回傳 undefined。 */
+export function findTailscaleIp(): string | undefined {
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const i of list ?? []) {
+      if (i.family === 'IPv4' && isTailscaleAddress(i.address)) { return i.address; }
+    }
+  }
+  return undefined;
+}
+
 export interface TokenStore {
   load(): string[];
   save(hashes: string[]): void;
@@ -20,14 +43,16 @@ const MAX_FAILS = 10;           // 每個來源 IP 每分鐘最多失敗次數
 const FAIL_WINDOW_MS = 60_000;
 
 export class PairingServer {
-  private server?: http.Server;
+  private server?: http.Server | https.Server;
   private readonly pending = new Map<string, number>(); // 配對碼雜湊 → 到期時間戳
   private readonly tokens: Set<string>;                 // token 雜湊
   private readonly fails = new Map<string, { count: number; reset: number }>();
 
   constructor(
     private readonly ttlMs: number = 5 * 60_000,
-    private readonly store?: TokenStore
+    private readonly store?: TokenStore,
+    /** 回傳 false 的來源位址會在連線層直接被切斷。 */
+    private readonly allowedAddress?: (addr: string | undefined) => boolean
   ) {
     this.tokens = new Set(store?.load() ?? []);
   }
@@ -49,11 +74,17 @@ export class PairingServer {
     this.persist();
   }
 
-  start(host: string, port: number): Promise<void> {
+  start(host: string, port: number, tls?: TlsOptions): Promise<void> {
     if (this.server) {
       return Promise.resolve();
     }
-    const server = http.createServer((req, res) => this.handle(req, res));
+    const handler = (req: http.IncomingMessage, res: http.ServerResponse) => this.handle(req, res);
+    const server = tls ? https.createServer(tls, handler) : http.createServer(handler);
+    server.on('connection', (socket) => {
+      if (this.allowedAddress && !this.allowedAddress(socket.remoteAddress)) {
+        socket.destroy();
+      }
+    });
     this.server = server;
     return new Promise((resolve, reject) => {
       server.once('error', (err) => {

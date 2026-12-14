@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { OllamaChatPanel } from './ollama-chat';
-import { PairingServer } from './pairing';
+import * as fs from 'fs';
+import { PairingServer, findTailscaleIp, isTailscaleAddress, TlsOptions } from './pairing';
 
 interface ChatSessionInfo { id: string; title: string; }
 
@@ -42,7 +43,10 @@ export function activate(context: vscode.ExtensionContext) {
   pairing = new PairingServer(5 * 60_000, {
     load: () => context.globalState.get<string[]>('amiAiClaw.pairedTokens', []),
     save: (hashes) => { void context.globalState.update('amiAiClaw.pairedTokens', hashes); }
-  });
+  }, (addr) =>
+    !vscode.workspace.getConfiguration('amiAiClaw').get<boolean>('pairing.tailscaleOnly', true)
+    || isTailscaleAddress(addr)
+  );
   const sessionsProvider = new ChatSessionsProvider(context);
 
   context.subscriptions.push(
@@ -101,12 +105,38 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.commands.registerCommand('amiAiClaw.createPairingLink', async () => {
       const cfg = vscode.workspace.getConfiguration('amiAiClaw');
-      const host = cfg.get<string>('pairing.host', '127.0.0.1');
       const port = cfg.get<number>('pairing.port', 8765);
       const publicUrl = cfg.get<string>('pairing.publicUrl', '');
-      const baseUrl = publicUrl || `http://${host}:${port}`;
+      const tailscaleOnly = cfg.get<boolean>('pairing.tailscaleOnly', true);
+      let host = cfg.get<string>('pairing.host', '');
+      if (tailscaleOnly) {
+        if (host && !isTailscaleAddress(host)) {
+          vscode.window.showErrorMessage('已啟用「僅限 Tailscale」，pairing.host 必須是 Tailscale 位址（100.64.0.0/10），或留空以自動偵測。');
+          return;
+        }
+        host = host || findTailscaleIp() || '';
+        if (!host) {
+          vscode.window.showErrorMessage('找不到 Tailscale 網卡。請確認 Tailscale 已啟動並登入。');
+          return;
+        }
+      } else {
+        host = host || '127.0.0.1';
+      }
+      let tls: TlsOptions | undefined;
+      const certPath = cfg.get<string>('pairing.tlsCert', '');
+      const keyPath = cfg.get<string>('pairing.tlsKey', '');
+      if (certPath || keyPath) {
+        try {
+          tls = { cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) };
+        } catch (err) {
+          vscode.window.showErrorMessage(`讀取 TLS 憑證失敗：${(err as Error).message}`);
+          return;
+        }
+      }
+      const baseUrl = publicUrl || `${tls ? 'https' : 'http'}://${host}:${port}`;
       try {
-        await pairing.start(host, port);
+        pairing.stop();   // 以最新設定重新啟動
+        await pairing.start(host, port, tls);
       } catch (err) {
         vscode.window.showErrorMessage(`配對伺服器啟動失敗：${(err as Error).message}`);
         return;
@@ -114,10 +144,13 @@ export function activate(context: vscode.ExtensionContext) {
       const link = pairing.createLink(baseUrl);
       await vscode.env.clipboard.writeText(link);
       const local = /^(127\.|localhost)/.test(new URL(baseUrl).hostname);
+      const certMismatch = !!tls && !publicUrl;
       vscode.window.showInformationMessage(
         local
-          ? '連結已複製，但位址為本機（127.0.0.1），手機無法連線。請將 amiAiClaw.pairing.host 或 publicUrl 設為 VPN 位址。'
-          : '一次性配對連結已複製到剪貼簿（5 分鐘內有效，只能使用一次）。'
+          ? '連結已複製，但位址為本機（127.0.0.1），手機無法連線。'
+          : certMismatch
+            ? '連結已複製。已啟用 HTTPS，但未設定 publicUrl，以 IP 連線會與憑證網域不符；請將 publicUrl 設為 https://<機器>.<tailnet>.ts.net:' + port
+            : '一次性配對連結已複製到剪貼簿（5 分鐘內有效，只能使用一次）。'
       );
     })
   );
