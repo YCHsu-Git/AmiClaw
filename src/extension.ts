@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { OllamaChatPanel } from './ollama-chat';
 import * as fs from 'fs';
+import { ensureTailscaleCert } from './tailscale';
 import { PairingServer, findTailscaleIp, isTailscaleAddress, TlsOptions } from './pairing';
 
 interface ChatSessionInfo { id: string; title: string; }
@@ -123,6 +124,8 @@ export function activate(context: vscode.ExtensionContext) {
         host = host || '127.0.0.1';
       }
       let tls: TlsOptions | undefined;
+      let autoDomain = '';
+      let certWarning = '';
       const certPath = cfg.get<string>('pairing.tlsCert', '');
       const keyPath = cfg.get<string>('pairing.tlsKey', '');
       if (certPath || keyPath) {
@@ -132,8 +135,17 @@ export function activate(context: vscode.ExtensionContext) {
           vscode.window.showErrorMessage(`讀取 TLS 憑證失敗：${(err as Error).message}`);
           return;
         }
+      } else if (tailscaleOnly && cfg.get<boolean>('pairing.autoCert', true)) {
+        try {
+          const ac = await ensureTailscaleCert(context.globalStorageUri.fsPath);
+          tls = { cert: fs.readFileSync(ac.cert), key: fs.readFileSync(ac.key) };
+          autoDomain = ac.domain;
+        } catch (err) {
+          certWarning = `自動憑證失敗，已改用 HTTP：${(err as Error).message}`;
+        }
       }
-      const baseUrl = publicUrl || `${tls ? 'https' : 'http'}://${host}:${port}`;
+      const baseUrl = publicUrl
+        || (autoDomain ? `https://${autoDomain}:${port}` : `${tls ? 'https' : 'http'}://${host}:${port}`);
       try {
         pairing.stop();   // 以最新設定重新啟動
         await pairing.start(host, port, tls);
@@ -144,7 +156,8 @@ export function activate(context: vscode.ExtensionContext) {
       const link = pairing.createLink(baseUrl);
       await vscode.env.clipboard.writeText(link);
       const local = /^(127\.|localhost)/.test(new URL(baseUrl).hostname);
-      const certMismatch = !!tls && !publicUrl;
+      const certMismatch = !!tls && !publicUrl && !autoDomain;
+      if (certWarning) { vscode.window.showWarningMessage(certWarning); }
       vscode.window.showInformationMessage(
         local
           ? '連結已複製，但位址為本機（127.0.0.1），手機無法連線。'

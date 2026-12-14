@@ -162,6 +162,11 @@
             "default": "",
             "description": "監聽位址。啟用「僅限 Tailscale」時留空即自動偵測本機 Tailscale IP；未啟用時預設 127.0.0.1。"
           },
+          "amiAiClaw.pairing.autoCert": {
+            "type": "boolean",
+            "default": true,
+            "description": "啟用「僅限 Tailscale」且未手動設定憑證時，自動呼叫 tailscale cert 簽發並更新 HTTPS 憑證（需 tailnet 已啟用 MagicDNS 與 HTTPS）。失敗時退回 HTTP 並提示。"
+          },
           "amiAiClaw.pairing.tlsCert": {
             "type": "string",
             "default": "",
