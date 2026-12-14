@@ -6,6 +6,7 @@ const exec = promisify(nodeExec);
 import { OllamaChatPanel } from './ollama-chat';
 import * as fs from 'fs';
 import { ensureTailscaleCert } from './tailscale';
+import { showPairingQr } from './pairing-qr';
 import { PairingServer, findTailscaleIp, isTailscaleAddress, TlsOptions } from './pairing';
 import { setAutoPilotActive, setAutoPilotEnabledBySetting } from './autopilot';
 import { ToDoManager } from './services/ToDoManager';
@@ -433,6 +434,11 @@ export function activate(context: vscode.ExtensionContext) {
       }
       const link = pairing.createLink(baseUrl);
       await vscode.env.clipboard.writeText(link);
+      try {
+        await showPairingQr(link, 5 * 60_000);
+      } catch (err) {
+        vscode.window.showWarningMessage(`無法顯示 QR code（連結仍已複製）：${(err as Error).message}`);
+      }
       const local = /^(127\.|localhost)/.test(new URL(baseUrl).hostname);
       const certMismatch = !!tls && !publicUrl && !autoDomain;
       if (certWarning) { vscode.window.showWarningMessage(certWarning); }
@@ -441,7 +447,7 @@ export function activate(context: vscode.ExtensionContext) {
           ? '連結已複製，但位址為本機（127.0.0.1），手機無法連線。'
           : certMismatch
             ? '連結已複製。已啟用 HTTPS，但未設定 publicUrl，以 IP 連線會與憑證網域不符；請將 publicUrl 設為 https://<機器>.<tailnet>.ts.net:' + port
-            : '一次性配對連結已複製到剪貼簿（5 分鐘內有效，只能使用一次）。'
+            : '請用手機相機掃描 QR code；連結也已複製到剪貼簿（5 分鐘內有效，只能使用一次）。'
       );
     })
   );
