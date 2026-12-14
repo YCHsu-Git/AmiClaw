@@ -142,6 +142,7 @@ const ASK_SUMMARY_ACK = '已了解先前對話的進度與重要資訊，繼續�
 export class QueryEngine {
   private _pendingSendCts: vscode.CancellationTokenSource | null = null;
   private _modelContextLength = 0;   // 從 Ollama /api/show 取得的實際 context window（0 = 未知）
+  private _ctxModelKey = '';
   private _stickyPromptCache = new Map<string, StickyPromptCacheEntry>();
   private _stickyRouteByModel = new Map<string, string>();
 
@@ -1170,9 +1171,13 @@ export class QueryEngine {
     // 向 Ollama/vLLM 查詢實際 context window；Copilot 模型回傳 0
     if (!isCopilotModel(model)) {
       const ctxLen = await this._services.ollamaGetContextLength(baseUrl, model);
+      const key = `${baseUrl}||${model}`;
       if (ctxLen > 0) { this._modelContextLength = ctxLen; }
+      else if (key !== this._ctxModelKey) { this._modelContextLength = 0; } // 換了模型就不可沿用別的模型的視窗
+      this._ctxModelKey = key;
     } else {
       this._modelContextLength = 0;
+      this._ctxModelKey = '';
     }
 
     // 觸發摘要的門檻：60% 不夠，需預留 tool defs (~7K tokens) + 程式碼密度差異 (3 vs 4 chars/token)

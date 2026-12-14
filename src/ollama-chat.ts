@@ -44,6 +44,10 @@ import { extractProviderResources, generateResourceFetchPrompt } from './artifac
 import { ToDoIntegration } from './services/ToDoIntegration';
 import type { ToDoManager } from './services/ToDoManager';
 
+// 長期記憶只存在 workspaceState（每個工作區各一份）。舊版存在 globalState，所有工作區共用，造成記憶互相混雜。
+const LTM_STATE_KEY = 'amiAiClaw.longTermMemory';
+const LEGACY_GLOBAL_LTM_KEY = 'amiAiClaw.longTermMemory';
+
 interface WebviewModelOption {
   id: string;
   label: string;
@@ -580,18 +584,16 @@ export class OllamaChatPanel {
         const fileLtm = vscode.workspace.getConfiguration('amiAiClaw').get<boolean>('autoMemoryEnabled', true) === false ? '' : await memdir.readMemoryIndex();
         this._ltmCache = fileLtm.trim()
           ? fileLtm
-          : (this._context.globalState.get<string>('amiAiClaw.longTermMemory') ?? '');
+          : (this._context.workspaceState.get<string>(LTM_STATE_KEY) ?? '');
         // Load rules layer (always-injected project conventions)
         try { this._rulesCache = await memdir.loadRulesLayer(); } catch { this._rulesCache = ''; }
       } catch {
-        this._ltmCache = this._context.globalState.get<string>('amiAiClaw.longTermMemory') ?? '';
+        this._ltmCache = this._context.workspaceState.get<string>(LTM_STATE_KEY) ?? '';
       }
     })();
-    // 載入先前序列化的短期對話（优先從 workspaceState 讀，後已寫入用 workspaceState）
+    // 載入先前序列化的短期對話。只讀 workspaceState：舊版的 globalState 備援是所有工作區共用的，會把別的專案的對話帶進來
     const persistedChats =
-      this._context.workspaceState.get<Record<string, ChatMessage[]>>('amiAiClaw.chatHistories') ??
-      this._context.globalState.get<Record<string, ChatMessage[]>>('amiAiClaw.chatHistories') ??
-      undefined;
+      this._context.workspaceState.get<Record<string, ChatMessage[]>>('amiAiClaw.chatHistories') ?? undefined;
     if (persistedChats) {
       this._chatHistories = persistedChats as Record<string, ChatMessage[]>;
       // 載入的是純陣列：包成 proxy 並讓 _chatHistory 指向目前 session，否則啟動後第一次 push 不會被持久化
@@ -603,7 +605,9 @@ export class OllamaChatPanel {
 
     // Seed long-term memory with Atlassian rules (re-seed when version tag changes)
     const LTM_SEED_VER = 'atlassian-v3';
-    const existingLtm = context.globalState.get<string>('amiAiClaw.longTermMemory') ?? '';
+    // 種子只寫入「目前工作區」的 workspaceState；undefined = 從未初始化，'' = 使用者已清除（不再重新種入）
+    const existingLtmRaw = context.workspaceState.get<string>(LTM_STATE_KEY);
+    const existingLtm = existingLtmRaw ?? '';
     const atlassianSeed = `[${LTM_SEED_VER}]
 【Atlassian for VS Code — atlassian.atlascode】
 
@@ -612,11 +616,11 @@ export class OllamaChatPanel {
 2. 分析 / RCA / 查看內容：第一步必須立即呼叫 jira_fetch，取得內容後再回答。
 3. 「我將」「我會」「我打算」等宣告意圖而不伴隨工具呼叫，一律禁止。
 4. 工具判斷：jira_fetch=取得內容供分析; jira_open=開 VS Code UI; jira_create=建立; jira_transition=轉狀態; bb_create_pr=開 PR; rovo_ask=問 Rovo Dev（回傳 AI 回覆，可含 Jira/Confluence 知識）。`;
-    if (!existingLtm.includes(LTM_SEED_VER)) {
+    if (existingLtmRaw === undefined || (existingLtm !== '' && !existingLtm.includes(LTM_SEED_VER))) {
       // Remove any previous atlassian seed block before re-seeding
       const stripped = existingLtm.replace(/\[atlassian-v\d+\][\s\S]*?(?=\n\n\[|$)/g, '').trim();
       const seeded = stripped ? stripped + '\n\n' + atlassianSeed : atlassianSeed;
-      context.globalState.update('amiAiClaw.longTermMemory', seeded);
+      void context.workspaceState.update(LTM_STATE_KEY, seeded);
     }
 
     // 載入先前序列化的 Agent 對話記錄
@@ -629,6 +633,14 @@ export class OllamaChatPanel {
     }
 
     this._panel.onDidDispose(() => this.dispose(), null, this._disposables);
+
+    // 設定變更（模型 / 網址 / numCtx / 壓縮門檻）時重新偵測 context 視窗並刷新進度條，
+    // 否則要等下一次發訊息或切換 session 才會更新。
+    this._disposables.push(vscode.workspace.onDidChangeConfiguration(e => {
+      if (['model', 'url', 'urls', 'numCtx', 'autoSummarizeThreshold'].some(k => e.affectsConfiguration(`amiAiClaw.${k}`))) {
+        void this._agentExecutor.refreshContextLength().catch(() => { /* 非關鍵 */ });
+      }
+    }));
 
     this._panel.webview.onDidReceiveMessage(async message => {
       OllamaChatPanel.log('Received message: ' + message.type);
@@ -1013,6 +1025,9 @@ export class OllamaChatPanel {
           case 'memorySave':
             await this.saveLongTermMemory(message.ltm as string);
             this._panel.webview.postMessage({ type: 'memorySaved' });
+            break;
+          case 'memoryClear':
+            await vscode.commands.executeCommand('amiAiClaw.clearMemory');
             break;
           case 'saveTextFile': {
             // 通用「另存新檔」：webview 無法自行觸發下載，內容由 host 寫入使用者選定的位置
@@ -1749,7 +1764,21 @@ ${historyText}
 
   private getLongTermMemory(): string {
     // _ltmCache is loaded eagerly at init and kept in sync by saveLongTermMemory()
-    return this._ltmCache || (this._context.globalState.get<string>('amiAiClaw.longTermMemory') ?? '');
+    return this._ltmCache || (this._context.workspaceState.get<string>(LTM_STATE_KEY) ?? '');
+  }
+
+  /**
+   * 清除「目前工作區」的記憶：記憶資料夾內的 .md（MEMORY.md 索引、主題記憶、session 筆記）、
+   * 記憶快取與 workspaceState。includeLegacyGlobal 另外清掉舊版存在全域 globalState、跨工作區殘留的長期記憶。
+   */
+  public async clearMemory(includeLegacyGlobal: boolean): Promise<{ dir: string; removed: number }> {
+    const result = await memdir.clearMemoryFiles();
+    this._ltmCache = '';
+    await this._context.workspaceState.update(LTM_STATE_KEY, '');
+    if (includeLegacyGlobal) { await this._context.globalState.update(LEGACY_GLOBAL_LTM_KEY, undefined); }
+    this._panel.webview.postMessage({ type: 'memoryLoaded', ltm: '', persona: vscode.workspace.getConfiguration('amiAiClaw').get<string>('systemPrompt') ?? '', historyCount: this._chatHistory.length, historyPreview: '', sessionId: this._activeSessionId, usageStats: this._usageStats });
+    OllamaChatPanel.log(`[clearMemory] ${result.dir} 已刪除 ${result.removed} 個檔案${includeLegacyGlobal ? '（含舊版全域記憶）' : ''}`);
+    return result;
   }
 
   private async saveLongTermMemory(text: string): Promise<void> {
@@ -1759,7 +1788,7 @@ ${historyText}
     } catch (e) {
       OllamaChatPanel.log('saveMemoryIndex error: ' + (e instanceof Error ? e.message : String(e)));
     }
-    await this._context.globalState.update('amiAiClaw.longTermMemory', text);
+    await this._context.workspaceState.update(LTM_STATE_KEY, text);
   }
 
   private async handleInsert(code: string): Promise<void> {

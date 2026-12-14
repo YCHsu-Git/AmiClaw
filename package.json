@@ -74,6 +74,10 @@
         "title": "AmiClaw: 清空 AmiClawToClaudeToDo.md"
       },
       {
+        "command": "amiAiClaw.clearMemory",
+        "title": "AmiClaw: 清除目前工作區的記憶"
+      },
+      {
         "command": "amiAiClaw.clearWorkspaceData",
         "title": "AmiClaw: 清除工作目錄所有紀錄與資料"
       },

@@ -54,6 +54,19 @@ export async function saveMemoryIndex(text: string): Promise<void> {
   await fs.writeFile(p, text, 'utf8');
 }
 
+/** 刪除目前記憶資料夾內的 .md（索引、主題記憶、session 筆記）。不動 task-history.json 與 RULES.md（後者在 .amiclaw/ 根目錄，非記憶資料夾）。 */
+export async function clearMemoryFiles(): Promise<{ dir: string; removed: number }> {
+  const dir = paths.getDefaultMemoryDir();
+  let removed = 0;
+  let items: import('fs').Dirent[] = [];
+  try { items = await fs.readdir(dir, { withFileTypes: true }); } catch { return { dir, removed }; }
+  for (const it of items) {
+    if (!it.isFile() || !it.name.endsWith('.md')) continue;
+    try { await fs.unlink(path.join(dir, it.name)); removed++; } catch { /* 單檔失敗略過 */ }
+  }
+  return { dir, removed };
+}
+
 export async function listMemoryFiles(): Promise<string[]> {
   // Prefer workspace-scoped memory files when present
   const wsDir = paths.getWorkspaceMemoryDir();
@@ -111,6 +124,7 @@ export default {
   ensureMemoryDirExists,
   readMemoryIndex,
   saveMemoryIndex,
+  clearMemoryFiles,
   listMemoryFiles,
   loadRulesLayer,
 };

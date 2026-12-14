@@ -89,6 +89,13 @@
 - [x] **webview / 其他**：長輸出用 `appendData`（取代 O(n²) 的 `textContent +=`）；模型清單 fallback 不再覆寫使用者設定；檔案修改清單的勾選在新增項目時同步位移；快照上限 300KB 並在回覆結束後自動儲存；LTM 匯出改由 host 另存新檔；模型管理的伺服器選單重建時保留選擇；`ToDoManager` 載入驗證形狀、進度寫檔改為 1 秒合併；`/doctor` 工具數不再寫死 60；`AgentCarryover` 物件去重
 - **刻意未修 / 屬設計取捨（仍需你決定或實測）**：① WhatsApp 啟動即自動重連——服務綁在側邊欄 webview 面板上，沒有面板就沒有 `WhatsAppManager`，要改需要把 WA 從面板抽成擴充層級單例（較大的重構）；② `HIGH_RISK_CMD` 仍是 regex（可繞過，classifier 是第二層）；③ Team agent 模式仍固定 2 輪、Team 長時間執行的回呼仍於呼叫當下才讀 active session（已由「執行中禁止切換」緩解）；④ `_waLastFinalText` 自動回覆、三個死碼壓縮模組、`archive/` 清理；⑤ `getOllamaUrls` 對重複 URL 視為停用的語意；⑥ `DockerHelpers` timeout 只殺 docker client；⑦ **以上全部都沒有在真實 VS Code / 真實模型上跑過**，只有 `tsc` 與 47 項單元測試。
 
+**第四輪（2026-12-06，尚未 commit、尚未編譯）— 記憶跨工作區混雜 + 清除功能**：**這台機器的 shell 沒有 node / npm，`tsc` 與 `npm test` 都沒跑過**，請先在本機執行 `tsc --noEmit` 與 `npm test`。
+- [x] **根因**：下列四項存在所有工作區共用的 `globalState`：長期記憶備援（工作區 `MEMORY.md` 為空時退回讀全域那份，等於讀到別的專案寫的內容）、Atlassian 種子、側邊欄 session 清單（`amiAiClaw.sessions` / `activeSessionId`）、舊的 `chatHistories` 備援
+- [x] **改為每個工作區各一份**：長期記憶備援 / 種子 / 儲存改用 `workspaceState`；session 清單與 active id 改用 `workspaceState`（`extension.ts`）；移除 `chatHistories` 的 `globalState` 備援。種子規則：`undefined` = 從未初始化才種入，`''` = 使用者已清除、不再種回
+- [x] **清除功能**：新指令 `amiAiClaw.clearMemory`（「AmiClaw: 清除目前工作區的記憶」）→ QuickPick（僅此工作區 / 另含舊版全域記憶）→ 強制確認 → 刪除記憶資料夾內的 `.md`（`MEMORY.md`、主題記憶、session 筆記）、清空 `_ltmCache` 與 `workspaceState`，並重新整理 webview。不動 `task-history.json`、`.amiclaw/RULES.md`。新增 `memdir.clearMemoryFiles()`、`OllamaChatPanel.clearMemory()`；記憶視窗的「🗑 清除」鈕改走此指令（先前只清文字框、不刪檔案）
+- 行為變化需留意：(1) 升級後側邊欄 session 清單會從空白開始（舊清單在全域；對話內容本身原本就依工作區存，不受影響）；(2) 舊的全域長期記憶不再被讀取，也**不會自動刪除**（可能含手寫筆記），需在清除指令選第二項才會清掉
+- 第四輪尚未處理：`usageStats`、`auditLog` 仍在 `globalState`（跨工作區累計，是否要分開待決定）；沒有工作區時記憶落在 `~/.amiclaw/global/memory`，清除指令會清那個資料夾；清除功能沒有單元測試（`memdir` 依賴 `vscode`，需另行 mock）。
+
 ---
 
 ## 總覽：為什麼 claw 會失憶（根因摘要）

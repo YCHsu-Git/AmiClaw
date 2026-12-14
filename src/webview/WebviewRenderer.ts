@@ -3923,10 +3923,8 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
       });
       var clearLtmBtn = document.getElementById('clearLtmBtn');
       if (clearLtmBtn) clearLtmBtn.addEventListener('click', function() {
-        var area = document.getElementById('ltmArea');
-        if (area) area.value = '';
-        renderLtmEntries();
-        vscode.postMessage({ type: 'memorySave', ltm: '' });
+        // 由 host 跳出確認並刪除目前工作區的記憶檔案（只清文字框不會刪掉 MEMORY.md 以外的主題記憶）
+        vscode.postMessage({ type: 'memoryClear' });
       });
       var resetUsageBtn = document.getElementById('resetUsageBtn');
       if (resetUsageBtn) resetUsageBtn.addEventListener('click', function() {

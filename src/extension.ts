@@ -10,6 +10,8 @@ import { PairingServer, findTailscaleIp, isTailscaleAddress, TlsOptions } from '
 import { setAutoPilotActive, setAutoPilotEnabledBySetting } from './autopilot';
 import { ToDoManager } from './services/ToDoManager';
 import { HeartbeatService } from './services/HeartbeatService';
+import * as memdir from './memdir/memdir';
+import paths from './memdir/paths';
 
 interface ChatSessionInfo { id: string; title: string; }
 
@@ -24,7 +26,7 @@ class ChatSessionsProvider implements vscode.TreeDataProvider<ChatSessionInfo> {
   refresh(): void { this._onDidChangeTreeData.fire(); }
 
   getTreeItem(session: ChatSessionInfo): vscode.TreeItem {
-    const activeId = this.context.globalState.get<string>('amiAiClaw.activeSessionId', 'default');
+    const activeId = this.context.workspaceState.get<string>('amiAiClaw.activeSessionId', 'default');
     const isActive = session.id === activeId;
     const item = new vscode.TreeItem(session.title, vscode.TreeItemCollapsibleState.None);
     item.command = { command: 'amiAiClaw.switchChatSession', title: '切換到此聊天', arguments: [session.id] };
@@ -36,7 +38,7 @@ class ChatSessionsProvider implements vscode.TreeDataProvider<ChatSessionInfo> {
   }
 
   getChildren(): vscode.ProviderResult<ChatSessionInfo[]> {
-    const sessions = this.context.globalState.get<ChatSessionInfo[]>('amiAiClaw.sessions', []);
+    const sessions = this.context.workspaceState.get<ChatSessionInfo[]>('amiAiClaw.sessions', []);
     return sessions.length > 0 ? sessions : [{ id: 'default', title: '聊天 1' }];
   }
 }
@@ -289,14 +291,51 @@ export function activate(context: vscode.ExtensionContext) {
     })
   );
 
+  // Command Palette → "AmiClaw: 清除目前工作區的記憶"
+  context.subscriptions.push(
+    vscode.commands.registerCommand('amiAiClaw.clearMemory', async () => {
+      const memDir = paths.getDefaultMemoryDir();
+      const hasLegacy = !!context.globalState.get<string>('amiAiClaw.longTermMemory');
+      const items: (vscode.QuickPickItem & { legacy: boolean })[] = [
+        { label: '清除目前工作區的記憶', description: memDir, detail: '刪除記憶資料夾內的 .md（MEMORY.md 索引、主題記憶、session 筆記）與長期記憶快取', legacy: false },
+      ];
+      if (hasLegacy) {
+        items.push({ label: '清除目前工作區的記憶 ＋ 舊版全域記憶', description: '含跨工作區共用的舊資料', detail: '舊版把長期記憶存在所有工作區共用的位置，其中可能混有其他專案的內容', legacy: true });
+      }
+      const pick = await vscode.window.showQuickPick(items, { placeHolder: '選擇要清除的記憶範圍' });
+      if (!pick) { return; }
+      const ok = await vscode.window.showWarningMessage(
+        `即將永久刪除：\n${memDir}\n底下的記憶檔案${pick.legacy ? '，以及舊版全域長期記憶' : ''}。\n\n此動作無法復原，確定要繼續嗎？`,
+        { modal: true },
+        '刪除'
+      );
+      if (ok !== '刪除') { return; }
+      try {
+        await OllamaChatPanel.createOrShow(context);
+        const panel = OllamaChatPanel.currentPanel;
+        let removed: number;
+        if (panel) {
+          removed = (await panel.clearMemory(pick.legacy)).removed;
+        } else {
+          removed = (await memdir.clearMemoryFiles()).removed;
+          await context.workspaceState.update('amiAiClaw.longTermMemory', '');
+          if (pick.legacy) { await context.globalState.update('amiAiClaw.longTermMemory', undefined); }
+        }
+        vscode.window.setStatusBarMessage(`🧹 AmiClaw：已清除記憶（${removed} 個檔案）`, 5000);
+      } catch (e) {
+        vscode.window.showErrorMessage(`AmiClaw 清除記憶失敗：${(e as Error)?.message ?? String(e)}`);
+      }
+    })
+  );
+
   context.subscriptions.push(
     vscode.window.registerTreeDataProvider('amiAiClaw.openChat', sessionsProvider)
   );
 
   // Wire up callback so webview updates propagate to the sidebar
   OllamaChatPanel.onSessionsChanged = (sessions: ChatSessionInfo[], activeId: string) => {
-    context.globalState.update('amiAiClaw.sessions', sessions);
-    context.globalState.update('amiAiClaw.activeSessionId', activeId);
+    context.workspaceState.update('amiAiClaw.sessions', sessions);
+    context.workspaceState.update('amiAiClaw.activeSessionId', activeId);
     sessionsProvider.refresh();
   };
 

@@ -892,6 +892,8 @@ export class AgentExecutor {
     }
     this._activeMessages = this._agentMessagesBySession[sessionId];
     this._postContextPercent(this._activeMessages);
+    // 先用目前已知的視窗立即顯示，再非同步重新偵測（重載後 _modelContextLength 為 0 會誤用 8000 預設門檻）
+    void this.refreshContextLength().catch(() => { /* 非關鍵 */ });
   }
 
   public setAgentMessagesForSession(sessionId: string, messages: AgentExecutorChatMessage[]): void {
@@ -1035,15 +1037,7 @@ export class AgentExecutor {
 
     // 查詢 context window（有 5 分鐘快取）；每次都重新取得，才能跟上「切換模型 / 修改 numCtx」，
     // 否則 _modelContextLength 會永遠停在第一次的值，壓縮門檻與 UI 百分比全部失準。
-    if (!model.startsWith('copilot::')) {
-      const ctxLen = await this._services.ollamaGetContextLength(baseUrl, model);
-      if (ctxLen > 0) {
-        if (ctxLen !== this._modelContextLength) { this._callbacks.log(`handleAgent: context_length=${ctxLen}`); }
-        this._modelContextLength = ctxLen;
-      }
-    } else {
-      this._modelContextLength = 0;
-    }
+    await this._detectContextLength(baseUrl, model);
     // 小 context（≤16384）時跳過大型注入以避免 token 超限
     const _smallCtx = this._modelContextLength > 0 && this._modelContextLength <= 16384;
 
@@ -2011,6 +2005,39 @@ export class AgentExecutor {
     this._postContextPercent();
   }
 
+  private _ctxModelKey = '';
+
+  /**
+   * 重新偵測 context 視窗（ollamaGetContextLength 內部有 5 分鐘快取，重複呼叫成本低）。
+   * 偵測失敗時：同一模型沿用上次的值（避免暫時性錯誤退回 8000 預設門檻），換了模型則歸零，不可沿用別的模型的視窗。
+   */
+  private async _detectContextLength(baseUrl: string, model: string): Promise<void> {
+    if (model.startsWith('copilot::')) { this._modelContextLength = 0; this._ctxModelKey = ''; return; }
+    const key = `${baseUrl}||${model}`;
+    let ctxLen = 0;
+    try { ctxLen = await this._services.ollamaGetContextLength(baseUrl, model); } catch { /* 視為偵測失敗 */ }
+    if (ctxLen > 0) {
+      if (ctxLen !== this._modelContextLength) { this._callbacks.log(`context_length=${ctxLen} (${model})`); }
+      this._modelContextLength = ctxLen;
+    } else if (key !== this._ctxModelKey) {
+      this._modelContextLength = 0;
+    }
+    this._ctxModelKey = key;
+  }
+
+  /** 依目前設定（或指定）的模型重新偵測 context 視窗並刷新百分比列；切換 session / 切換模型時呼叫。 */
+  public async refreshContextLength(modelOverride?: string): Promise<void> {
+    const cfg = vscode.workspace.getConfiguration('amiAiClaw');
+    const urls = this._services.getOllamaUrls(cfg);
+    const rawModel = modelOverride || cfg.get<string>('model') || 'llama3';
+    const normalized = rawModel.startsWith('copilot/') ? `copilot::${rawModel.slice('copilot/'.length)}` : rawModel;
+    const { url, model } = normalized.startsWith('copilot::')
+      ? { url: urls[0], model: normalized }
+      : this._services.decodeOllamaModel(normalized, urls);
+    await this._detectContextLength(url, model);
+    this._postContextPercent();
+  }
+
   // ─────────────────────────────────────────────────────────────────────────
   // Microcompact：清除舊工具結果（零 LLM，最便宜）
   // 仿 OpenHarness microcompact_messages()
@@ -2053,12 +2080,7 @@ export class AgentExecutor {
     const cfgThreshold = cfg.get<number>('autoSummarizeThreshold', 8000);
 
     // 向 Ollama/vLLM 查詢實際 context window；Copilot 模型回傳 0
-    if (!model.startsWith('copilot::')) {
-      const ctxLen = await this._services.ollamaGetContextLength(baseUrl, model);
-      if (ctxLen > 0) { this._modelContextLength = ctxLen; }
-    } else {
-      this._modelContextLength = 0;
-    }
+    await this._detectContextLength(baseUrl, model);
 
     // 觸發摘要的門檻：60% 不夠，需預留 tool defs (~7K tokens) + 程式碼密度差異 (3 vs 4 chars/token)
     const threshold = this._computeCompactThreshold(this._agentMessages);
