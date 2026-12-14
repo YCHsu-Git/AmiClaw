@@ -22,7 +22,7 @@
     "vsce": "^2.12.0"
   },
   "dependencies": {},
-  "activationEvents": ["onCommand:amiAiClaw.chat", "onCommand:amiAiClaw.sendToChat", "onView:amiAiClaw.openChat"],
+  "activationEvents": ["onCommand:amiAiClaw.chat", "onCommand:amiAiClaw.sendToChat", "onCommand:amiAiClaw.createPairingLink", "onView:amiAiClaw.openChat"],
   "contributes": {
     "viewsContainers": {
       "activitybar": [
@@ -66,6 +66,10 @@
       {
         "command": "amiAiClaw.deleteChatSession",
         "title": "刪除聊天"
+      },
+      {
+        "command": "amiAiClaw.createPairingLink",
+        "title": "產生手機配對連結"
       }
     ],
     "menus": {
@@ -143,6 +147,21 @@
             "type": "string",
             "default": "",
             "description": "（選填）Jira API Token（Cloud）或 Personal Access Token（Server/DC）。已安裝 atlascode 時不需要設定。"
+          },
+          "amiAiClaw.pairing.host": {
+            "type": "string",
+            "default": "127.0.0.1",
+            "description": "手機配對伺服器監聽的位址。請填 VPN 網卡的 IP，讓手機可透過 VPN 連線；預設只允許本機。"
+          },
+          "amiAiClaw.pairing.port": {
+            "type": "number",
+            "default": 8765,
+            "description": "手機配對伺服器的連接埠。"
+          },
+          "amiAiClaw.pairing.publicUrl": {
+            "type": "string",
+            "default": "",
+            "description": "（選填）配對連結中使用的基底 URL，例如 http://10.8.0.5:8765。未設定時依 host 與 port 組成。"
           }
         }
       }

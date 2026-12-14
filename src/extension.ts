@@ -1,7 +1,10 @@
 import * as vscode from 'vscode';
 import { OllamaChatPanel } from './ollama-chat';
+import { PairingServer } from './pairing';
 
 interface ChatSessionInfo { id: string; title: string; }
+
+const pairing = new PairingServer();
 
 class ChatSessionsProvider implements vscode.TreeDataProvider<ChatSessionInfo> {
   private _onDidChangeTreeData = new vscode.EventEmitter<void>();
@@ -90,6 +93,26 @@ export function activate(context: vscode.ExtensionContext) {
     })
   );
 
+  // 產生一次性手機配對連結（已複製到剪貼簿）
+  context.subscriptions.push(
+    vscode.commands.registerCommand('amiAiClaw.createPairingLink', async () => {
+      const cfg = vscode.workspace.getConfiguration('amiAiClaw');
+      const host = cfg.get<string>('pairing.host', '127.0.0.1');
+      const port = cfg.get<number>('pairing.port', 8765);
+      const publicUrl = cfg.get<string>('pairing.publicUrl', '');
+      const baseUrl = publicUrl || `http://${host}:${port}`;
+      try {
+        await pairing.start(host, port);
+      } catch (err) {
+        vscode.window.showErrorMessage(`配對伺服器啟動失敗：${(err as Error).message}`);
+        return;
+      }
+      const link = pairing.createLink(baseUrl);
+      await vscode.env.clipboard.writeText(link);
+      vscode.window.showInformationMessage('一次性配對連結已複製到剪貼簿（5 分鐘內有效，只能使用一次）。');
+    })
+  );
+
   // Right-click on file/folder in Explorer or Editor → send to chat
   context.subscriptions.push(
     vscode.commands.registerCommand('amiAiClaw.sendToChat', async (uri: vscode.Uri, allUris?: vscode.Uri[]) => {
@@ -102,4 +125,6 @@ export function activate(context: vscode.ExtensionContext) {
   );
 }
 
-export function deactivate() {}
+export function deactivate() {
+  pairing.stop();
+}
