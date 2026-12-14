@@ -22,7 +22,7 @@
     "vsce": "^2.12.0"
   },
   "dependencies": {},
-  "activationEvents": ["onCommand:amiAiClaw.chat", "onCommand:amiAiClaw.sendToChat", "onCommand:amiAiClaw.createPairingLink", "onView:amiAiClaw.openChat"],
+  "activationEvents": ["onCommand:amiAiClaw.chat", "onCommand:amiAiClaw.sendToChat", "onCommand:amiAiClaw.createPairingLink", "onCommand:amiAiClaw.revokePairedDevices", "onView:amiAiClaw.openChat"],
   "contributes": {
     "viewsContainers": {
       "activitybar": [
@@ -70,6 +70,10 @@
       {
         "command": "amiAiClaw.createPairingLink",
         "title": "產生手機配對連結"
+      },
+      {
+        "command": "amiAiClaw.revokePairedDevices",
+        "title": "撤銷所有已配對手機"
       }
     ],
     "menus": {

@@ -1,28 +1,52 @@
 import * as crypto from 'crypto';
 import * as http from 'http';
+import { APP_HTML, MANIFEST } from './app';
 
 /**
- * 手機配對服務：
+ * 手機配對服務（同時提供手機端 PWA）：
  * - createLink() 產生一次性配對連結（配對碼只能使用一次，預設 5 分鐘內有效）
- * - POST /api/pair       { "code": "..." } → { "token": "..." }
- * - GET  /api/status     Authorization: Bearer <token> → { "ok": true }
+ * - GET  /, /pair              手機端網頁 App
+ * - POST /api/pair             { "code": "..." } → { "token": "..." }
+ * - GET  /api/status           Authorization: Bearer <token> → { "ok": true }
+ * - POST /api/logout           撤銷目前 token
  * 配對碼與 token 皆只儲存 SHA-256 雜湊，不保存明文。
  */
+export interface TokenStore {
+  load(): string[];
+  save(hashes: string[]): void;
+}
+
+const MAX_FAILS = 10;           // 每個來源 IP 每分鐘最多失敗次數
+const FAIL_WINDOW_MS = 60_000;
+
 export class PairingServer {
   private server?: http.Server;
   private readonly pending = new Map<string, number>(); // 配對碼雜湊 → 到期時間戳
-  private readonly tokens = new Set<string>();          // token 雜湊
+  private readonly tokens: Set<string>;                 // token 雜湊
+  private readonly fails = new Map<string, { count: number; reset: number }>();
 
-  constructor(private readonly ttlMs: number = 5 * 60_000) {}
+  constructor(
+    private readonly ttlMs: number = 5 * 60_000,
+    private readonly store?: TokenStore
+  ) {
+    this.tokens = new Set(store?.load() ?? []);
+  }
 
   get running(): boolean {
     return this.server !== undefined;
   }
 
   createLink(baseUrl: string): string {
+    this.pruneExpired();
     const code = crypto.randomBytes(24).toString('base64url');
     this.pending.set(PairingServer.hash(code), Date.now() + this.ttlMs);
     return `${baseUrl.replace(/\/+$/, '')}/pair?code=${code}`;
+  }
+
+  /** 撤銷所有已配對的裝置。 */
+  revokeAll(): void {
+    this.tokens.clear();
+    this.persist();
   }
 
   start(host: string, port: number): Promise<void> {
@@ -49,6 +73,17 @@ export class PairingServer {
     return crypto.createHash('sha256').update(value).digest('hex');
   }
 
+  private persist(): void {
+    this.store?.save([...this.tokens]);
+  }
+
+  private pruneExpired(): void {
+    const now = Date.now();
+    for (const [k, exp] of this.pending) {
+      if (exp < now) { this.pending.delete(k); }
+    }
+  }
+
   /** 用配對碼換 token；不論成功或失敗，配對碼都會被移除（一次性）。 */
   private exchange(code: string): string | undefined {
     const key = PairingServer.hash(code);
@@ -59,62 +94,125 @@ export class PairingServer {
     }
     const token = crypto.randomBytes(32).toString('base64url');
     this.tokens.add(PairingServer.hash(token));
+    this.persist();
     return token;
   }
 
-  private isAuthorized(header: string | undefined): boolean {
-    if (!header || !header.startsWith('Bearer ')) {
-      return false;
+  private bearer(req: http.IncomingMessage): string | undefined {
+    const h = req.headers.authorization;
+    return h && h.startsWith('Bearer ') ? h.slice(7) : undefined;
+  }
+
+  private isAuthorized(token: string | undefined): boolean {
+    return !!token && this.tokens.has(PairingServer.hash(token));
+  }
+
+  private rateLimited(ip: string): boolean {
+    const now = Date.now();
+    const e = this.fails.get(ip);
+    if (!e || now > e.reset) { return false; }
+    return e.count >= MAX_FAILS;
+  }
+
+  private recordFail(ip: string): void {
+    const now = Date.now();
+    const e = this.fails.get(ip);
+    if (!e || now > e.reset) {
+      this.fails.set(ip, { count: 1, reset: now + FAIL_WINDOW_MS });
+    } else {
+      e.count++;
     }
-    return this.tokens.has(PairingServer.hash(header.slice(7)));
   }
 
   private handle(req: http.IncomingMessage, res: http.ServerResponse): void {
-    const send = (status: number, body: unknown) => {
-      res.writeHead(status, { 'Content-Type': 'application/json' });
+    const ip = req.socket.remoteAddress ?? 'unknown';
+    const path = (req.url ?? '/').split('?')[0];
+    const secure = {
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff'
+    };
+    const json = (status: number, body: unknown) => {
+      res.writeHead(status, { ...secure, 'Content-Type': 'application/json' });
       res.end(JSON.stringify(body));
     };
 
-    if (req.method === 'POST' && req.url === '/api/pair') {
-      let raw = '';
+    if (req.method === 'GET' && (path === '/' || path === '/pair')) {
+      res.writeHead(200, {
+        ...secure,
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'"
+      });
+      res.end(APP_HTML);
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/manifest.webmanifest') {
+      res.writeHead(200, { ...secure, 'Content-Type': 'application/manifest+json' });
+      res.end(MANIFEST);
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/pair') {
+      if (this.rateLimited(ip)) {
+        json(429, { error: 'too many attempts' });
+        req.resume();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let size = 0;
       let tooLarge = false;
       req.on('data', (chunk: Buffer) => {
-        raw += chunk.toString();
-        if (raw.length > 4096) {
+        size += chunk.length;
+        if (size > 4096) {
           tooLarge = true;
+          json(413, { error: 'payload too large' });
           req.destroy();
-        }
-      });
-      req.on('end', () => {
-        if (tooLarge) {
           return;
         }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        if (tooLarge) { return; }
         let code = '';
         try {
-          const parsed = JSON.parse(raw);
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
           code = typeof parsed?.code === 'string' ? parsed.code : '';
         } catch {
           code = '';
         }
         const token = code ? this.exchange(code) : undefined;
         if (token) {
-          send(200, { token });
+          json(200, { token });
         } else {
-          send(403, { error: 'invalid or expired code' });
+          this.recordFail(ip);
+          json(403, { error: 'invalid or expired code' });
         }
       });
       return;
     }
 
-    if (req.method === 'GET' && req.url === '/api/status') {
-      if (this.isAuthorized(req.headers.authorization)) {
-        send(200, { ok: true });
+    if (req.method === 'GET' && path === '/api/status') {
+      if (this.isAuthorized(this.bearer(req))) {
+        json(200, { ok: true });
       } else {
-        send(401, { error: 'unauthorized' });
+        json(401, { error: 'unauthorized' });
       }
       return;
     }
 
-    send(404, { error: 'not found' });
+    if (req.method === 'POST' && path === '/api/logout') {
+      const token = this.bearer(req);
+      if (this.isAuthorized(token)) {
+        this.tokens.delete(PairingServer.hash(token as string));
+        this.persist();
+        json(200, { ok: true });
+      } else {
+        json(401, { error: 'unauthorized' });
+      }
+      return;
+    }
+
+    json(404, { error: 'not found' });
   }
 }

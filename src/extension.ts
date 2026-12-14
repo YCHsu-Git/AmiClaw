@@ -4,7 +4,7 @@ import { PairingServer } from './pairing';
 
 interface ChatSessionInfo { id: string; title: string; }
 
-const pairing = new PairingServer();
+let pairing: PairingServer;
 
 class ChatSessionsProvider implements vscode.TreeDataProvider<ChatSessionInfo> {
   private _onDidChangeTreeData = new vscode.EventEmitter<void>();
@@ -39,6 +39,10 @@ function openAndSend(context: vscode.ExtensionContext, msg: object) {
 }
 
 export function activate(context: vscode.ExtensionContext) {
+  pairing = new PairingServer(5 * 60_000, {
+    load: () => context.globalState.get<string[]>('amiAiClaw.pairedTokens', []),
+    save: (hashes) => { void context.globalState.update('amiAiClaw.pairedTokens', hashes); }
+  });
   const sessionsProvider = new ChatSessionsProvider(context);
 
   context.subscriptions.push(
@@ -109,7 +113,22 @@ export function activate(context: vscode.ExtensionContext) {
       }
       const link = pairing.createLink(baseUrl);
       await vscode.env.clipboard.writeText(link);
-      vscode.window.showInformationMessage('一次性配對連結已複製到剪貼簿（5 分鐘內有效，只能使用一次）。');
+      const local = /^(127\.|localhost)/.test(new URL(baseUrl).hostname);
+      vscode.window.showInformationMessage(
+        local
+          ? '連結已複製，但位址為本機（127.0.0.1），手機無法連線。請將 amiAiClaw.pairing.host 或 publicUrl 設為 VPN 位址。'
+          : '一次性配對連結已複製到剪貼簿（5 分鐘內有效，只能使用一次）。'
+      );
+    })
+  );
+
+  // 撤銷所有已配對的手機
+  context.subscriptions.push(
+    vscode.commands.registerCommand('amiAiClaw.revokePairedDevices', async () => {
+      const ok = await vscode.window.showWarningMessage('撤銷所有已配對的手機？', { modal: true }, '撤銷');
+      if (ok !== '撤銷') { return; }
+      pairing.revokeAll();
+      vscode.window.showInformationMessage('已撤銷所有配對裝置。');
     })
   );
 
@@ -126,5 +145,5 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 export function deactivate() {
-  pairing.stop();
+  pairing?.stop();
 }
