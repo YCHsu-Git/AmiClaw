@@ -1,5 +1,13 @@
-node_modules/**
 dist/**
+# devDependency packages (not needed at runtime)
+node_modules/@types/**
+node_modules/typescript/**
+node_modules/@vscode/**
+# large unused from transitive deps
+node_modules/**/test/**
+node_modules/**/tests/**
+node_modules/**/*.md
+node_modules/**/.github/**
 src/**
 openclaw/**
 *.vsix
@@ -12,3 +20,19 @@ tsconfig.json
 rebuild.json.template
 Dockerfile
 README.md
+
+# repo-local / runtime artifacts (keep vsix small, avoid leaking local data)
+.venv/**
+.amiclaw/**
+archive/**
+docs/**
+memory/**
+scripts/**
+_explore*
+**/__pycache__/**
+.vscode/**
+.github/**
+.research/**
+ToDo.md
+task_history.json
+memory_keeper.py
