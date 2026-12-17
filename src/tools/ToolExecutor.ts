@@ -15,6 +15,7 @@ import { VscodeProvider } from './providers/VscodeProvider';
 import { FileSystemProvider } from './providers/FileSystemProvider';
 import { AtlassianProvider } from './providers/AtlassianProvider';
 import { NetworkProvider } from './providers/NetworkProvider';
+import { BrowserBridgeProvider } from './providers/BrowserBridgeProvider';
 import { IntegrationProvider } from './providers/IntegrationProvider';
 import { DevToolsProvider } from './providers/DevToolsProvider';
 import { LspProvider } from './providers/LspProvider';
@@ -71,6 +72,7 @@ export class ToolExecutor {
       new FileSystemProvider(),
       new AtlassianProvider(),
       new NetworkProvider(),
+      new BrowserBridgeProvider(),
       new IntegrationProvider(),
       new DevToolsProvider(),
       new LspProvider(),

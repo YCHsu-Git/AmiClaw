@@ -26,6 +26,7 @@ const BASIC: Record<string, string> = {
   sendKey: '送出訊息按鍵', systemPrompt: '角色設定',
   contextDepth: '專案分析深度', autoMemoryEnabled: '自動記憶',
   agentAutoApproveWrite: '自動允許寫入檔案', autoPilotEnabled: 'AutoPilot 自動核准',
+  'browserBridge.enabled': '瀏覽器橋接（OpenHoloTab）',
   'pairing.tailscaleOnly': '手機配對：僅限 Tailscale', 'pairing.port': '手機配對：連接埠',
 };
 

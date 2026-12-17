@@ -155,6 +155,14 @@
       {
         "command": "amiAiClaw.openSettingsPanel",
         "title": "AmiClaw: 開啟設定面板"
+      },
+      {
+        "command": "amiAiClaw.showBrowserBridgeInfo",
+        "title": "AmiClaw: 顯示瀏覽器橋接資訊"
+      },
+      {
+        "command": "amiAiClaw.resetBrowserBridgeToken",
+        "title": "AmiClaw: 重新產生瀏覽器橋接 token"
       }
     ],
     "keybindings": [
@@ -928,6 +936,26 @@
             "default": "visualebios.jenkins.showBuildHistory",
             "description": "啟用 jenkinsUseVscodeCommand 時，jenkins_status 對應的 VS Code 指令 ID（顯示建置歷史）。",
             "order": 10
+          }
+        }
+      },
+      {
+        "title": "整合：瀏覽器橋接",
+        "order": 6.5,
+        "properties": {
+          "amiAiClaw.browserBridge.enabled": {
+            "type": "boolean",
+            "default": false,
+            "order": 0,
+            "description": "啟用瀏覽器橋接：讓 Agent 透過 OpenHoloTab 擴充功能操作您的真實瀏覽器（Agent 用 real_browser 工具；每次操作都需您核准）。只監聽本機 127.0.0.1。啟用後請執行指令「AmiClaw: 顯示瀏覽器橋接資訊」取得 token。"
+          },
+          "amiAiClaw.browserBridge.port": {
+            "type": "number",
+            "default": 8766,
+            "minimum": 1024,
+            "maximum": 65535,
+            "order": 1,
+            "description": "橋接服務的連接埠（被占用時自動往後找）。實際連接埠會顯示在「顯示瀏覽器橋接資訊」。"
           }
         }
       },

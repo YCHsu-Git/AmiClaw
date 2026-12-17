@@ -61,7 +61,7 @@ const _WRITE_EFFECT = new Set([
   'batch_replace','rename_file','copy_file','todo_write','memory_write','lsp_rename_symbol',
 ]);
 const _SHELL_EFFECT  = new Set(['run_command','run_terminal','run_python']);
-const _NET_EFFECT    = new Set(['http_request','fetch_url','browser_navigate','browser_screenshot','browser_script']);
+const _NET_EFFECT    = new Set(['http_request','fetch_url','browser_navigate','browser_screenshot','browser_script','real_browser']);
 
 function _getEffect(toolName: string): ToolEffect | null {
   if (_WRITE_EFFECT.has(toolName)) return 'write';

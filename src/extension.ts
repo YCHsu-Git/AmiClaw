@@ -1,4 +1,5 @@
-﻿import { sanitizeMessages, runPhoneChat } from './phone-chat';
+﻿import { BrowserBridge, newBridgeToken, setBrowserBridge } from './browser-bridge';
+import { sanitizeMessages, runPhoneChat } from './phone-chat';
 import { showSettingsPanel } from './settings-panel';
 import * as vscode from 'vscode';
 import { exec as nodeExec } from 'child_process';
@@ -79,6 +80,24 @@ export function activate(context: vscode.ExtensionContext) {
     if (!messages) { emit({ t: 'error', message: '訊息格式錯誤。' }); return; }
     await runPhoneChat(messages, ev => emit(ev), signal);
   });
+  // ── 瀏覽器橋接（OpenHoloTab）：預設關閉；啟用後只監聽 127.0.0.1 ──
+  let bridge: BrowserBridge | undefined;
+  const syncBridge = async () => {
+    const cfg = vscode.workspace.getConfiguration('amiAiClaw');
+    const want = cfg.get<boolean>('browserBridge.enabled', false);
+    if (!want) { bridge?.stop(); bridge = undefined; setBrowserBridge(undefined); return; }
+    if (bridge?.running) { return; }
+    let token = await context.secrets.get('amiAiClaw.browserBridgeToken');
+    if (!token) { token = newBridgeToken(); await context.secrets.store('amiAiClaw.browserBridgeToken', token); }
+    bridge = new BrowserBridge(token);
+    try { await bridge.start(cfg.get<number>('browserBridge.port', 8766)); setBrowserBridge(bridge); }
+    catch (e) { bridge = undefined; void vscode.window.showErrorMessage('瀏覽器橋接啟動失敗：' + (e instanceof Error ? e.message : String(e))); }
+  };
+  void syncBridge();
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration(ev => { if (ev.affectsConfiguration('amiAiClaw.browserBridge')) { void syncBridge(); } }),
+    { dispose: () => { bridge?.stop(); setBrowserBridge(undefined); } },
+  );
   // ── Initialize AutoPilot State (Critical fix: was missing) ──────────────
   const autoPilotCfg = vscode.workspace.getConfiguration('amiAiClaw');
   const apEnabled = autoPilotCfg.get<boolean>('autoPilotEnabled', false);
@@ -393,6 +412,25 @@ export function activate(context: vscode.ExtensionContext) {
   // 產生一次性手機配對連結（已複製到剪貼簿）
   context.subscriptions.push(
     vscode.commands.registerCommand('amiAiClaw.openSettingsPanel', () => showSettingsPanel(context)),
+    vscode.commands.registerCommand('amiAiClaw.showBrowserBridgeInfo', async () => {
+      const cfg = vscode.workspace.getConfiguration('amiAiClaw');
+      if (!cfg.get<boolean>('browserBridge.enabled', false)) {
+        const pick = await vscode.window.showInformationMessage('瀏覽器橋接尚未啟用。要現在啟用嗎？', '啟用');
+        if (pick !== '啟用') { return; }
+        await cfg.update('browserBridge.enabled', true, vscode.ConfigurationTarget.Global);
+        await new Promise(r => setTimeout(r, 500));
+      }
+      const token = await context.secrets.get('amiAiClaw.browserBridgeToken');
+      if (!bridge?.running || !token) { void vscode.window.showErrorMessage('瀏覽器橋接啟動失敗，請查看輸出視窗。'); return; }
+      await vscode.env.clipboard.writeText(token);
+      void vscode.window.showInformationMessage(`瀏覽器橋接網址：http://127.0.0.1:${bridge.listenPort}\nToken 已複製到剪貼簿。請到 OpenHoloTab 的選項頁貼上並啟用。`, { modal: true });
+    }),
+    vscode.commands.registerCommand('amiAiClaw.resetBrowserBridgeToken', async () => {
+      const t = newBridgeToken();
+      await context.secrets.store('amiAiClaw.browserBridgeToken', t);
+      bridge?.setToken(t);
+      void vscode.window.showInformationMessage('已重新產生橋接 token。請執行「顯示瀏覽器橋接資訊」並更新 OpenHoloTab 的設定。');
+    }),
     vscode.commands.registerCommand('amiAiClaw.createPairingLink', async () => {
       const cfg = vscode.workspace.getConfiguration('amiAiClaw');
       const port = cfg.get<number>('pairing.port', 8765);
