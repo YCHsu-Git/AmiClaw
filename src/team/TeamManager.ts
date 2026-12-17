@@ -1070,7 +1070,14 @@ export class TeamManager {
       this._agentMessages = [];
       this._agentMessagesBySession[this._activeSessionId] = this._agentMessages;
 
-      const execPrompt = `${prompt}\n\n【輸出規則－強制】請將本次產生的所有程式碼與檔案，全部寫入相對路徑 \`compare-results/${dirName}/\` 目錄下（呼叫 write_file 等工具時路徑請以此為前綴），不要修改或建立此目錄以外的任何檔案。禁止讀取或列出 compare-results 目錄下其他模型的資料夾，這是公平比較的規則。完成後請簡短說明你做了什麼。`;
+      const execPrompt = `${prompt}
+
+【模型比較規則】你正在與其他模型用「完全相同的任務」做公平比較，請照做：
+1. 所有新增或修改的檔案，一律寫在 \`compare-results/${dirName}/\` 底下（呼叫 write_file / replace_in_file 時路徑以此為前綴），不要動此目錄以外的任何檔案。
+2. 可以讀取專案其他檔案作為背景，但禁止讀取或列出 compare-results 內其他模型的資料夾。
+3. 這是無人值守的執行：不要提問、不要等確認；遇到不明確處採用最合理的假設，並在最後說明你的假設。
+4. 交付要完整可用：必要的檔案都要產出，不要留 TODO 或省略段落；能驗證（型別檢查、執行、測試）就驗證，並如實回報結果。
+5. 結束時用簡短文字列出：產出的檔案清單、做法重點、做過的驗證、已知限制。`;
       this._callbacks.setCompareGuard(dirName);
       // 每個模型的選用預算（預設 0 = 不限制）：設定後，任一模型空轉 / 卡死只會耗掉自己的預算。
       const cmpCfg = vscode.workspace.getConfiguration('amiAiClaw');
@@ -1121,7 +1128,30 @@ export class TeamManager {
         try { filesText = await this._callbacks.executeTool('read_files', { paths: relFiles.slice(0, 30) }); } catch (e) { filesText = `(無法讀取檔案：${e instanceof Error ? e.message : String(e)})`; }
       }
 
-      const judgePrompt = `你是程式碼評審裁判。以下是任務要求，以及模型「${display}」針對此任務所產生的程式碼／檔案。\n\n【任務】\n${prompt}\n\n【目錄清單：${dirRel}】\n${listing || '(空)'}\n\n【檔案內容】\n${filesText}\n\n請針對「${display}」這次的表現撰寫一份簡短評價報告（Markdown 格式），至少包含：\n1. 完成度（是否確實完成任務）\n2. 程式碼品質（可讀性、正確性、是否遵循既有慣例）\n3. 優點\n4. 缺點／風險\n5. 總評分（1-10 分）\n只輸出 Markdown 內容本身，不要加額外說明。`;
+      const judgePrompt = `你是公正的程式碼評審裁判。同一個任務交給多個模型各自完成，你現在只評「${display}」這一份。請只根據下方的任務與實際產出判斷，不要臆測沒有看到的內容，也不要因模型名稱而偏袒。
+
+【任務】
+${prompt}
+
+【目錄清單：${dirRel}】
+${listing || '(空)'}
+
+【檔案內容】
+${filesText}
+
+請輸出 Markdown 評價報告，固定使用以下結構：
+## 完成度
+逐項對照任務要求，標示「已完成／部分完成／未完成」，並指出對應的檔案。
+## 程式碼品質
+正確性、可讀性、是否沿用專案既有慣例、錯誤處理與邊界情況。引用具體檔案或函式名稱作為證據。
+## 優點
+## 缺點與風險
+## 評分
+- 完成度（0-5）：
+- 品質（0-5）：
+- 總評分（1-10，必須與上面一致；沒有產出任何檔案則給 1）：
+
+只輸出 Markdown 本身，不要加額外說明。`;
 
       let evalText = '';
       try {
