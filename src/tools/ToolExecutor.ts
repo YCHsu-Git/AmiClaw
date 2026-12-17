@@ -175,6 +175,7 @@ export class ToolExecutor {
   /** Compare 模式期間限制工具只能存取 `compare-results/<ownDir>`，避免各模型互相偷看對方產出。傳 null 解除限制。 */
   public setCompareGuard(ownDir: string | null): void {
     this._compareGuard = ownDir ? { ownDir } : null;
+    this._policy.setCompareAllowDir(ownDir);
   }
 
   private static readonly COMPARE_GUARD_PATH_KEYS = ['path', 'src', 'dest', 'new_path', 'a', 'b', 'path_a', 'path_b', 'root', 'file', 'cwd', 'include', 'output', 'output_dir', 'db_path'];

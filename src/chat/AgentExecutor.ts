@@ -223,6 +223,10 @@ export class AgentExecutor {
     return this._agentRunning;
   }
 
+  private _nextRunMaxSteps: number | null = null;
+  /** 下一次 handleAgent 的步數上限（一次性；Compare 模式用來限制每個模型的預算）。 */
+  public setNextRunMaxSteps(n: number | null): void { this._nextRunMaxSteps = n; }
+
   public cancelAgent(): void {
     this._agentCancel = true;
     this._agentQueue.clear();
@@ -1216,7 +1220,8 @@ export class AgentExecutor {
       let _repeatStop = false;
       let _finishedNormally = false;
       let _lastStep = 0;
-      const _maxSteps = Math.max(10, Number(vscode.workspace.getConfiguration('amiAiClaw').get<number>('agentMaxSteps', 500)) || 500);
+      const _maxSteps = this._nextRunMaxSteps ?? Math.max(10, Number(vscode.workspace.getConfiguration('amiAiClaw').get<number>('agentMaxSteps', 500)) || 500);
+      this._nextRunMaxSteps = null;
       for (let step = 0; step < _maxSteps && !this._agentCancel; step++) {
         _lastStep = step;
         this._setExpectedProgress(`Agent 執行中 (${step + 1} 輪)…`, this._estimateAgentProgress(step, this._agentQueue.length));

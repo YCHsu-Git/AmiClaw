@@ -24,6 +24,9 @@ export interface TeamManagerCallbacks {
   executeTool: (name: string, args: Record<string, unknown>) => Promise<string>;
   /** Compare 模式公平性限制：非 null 時工具僅能存取 compare-results/<ownDir>，傳 null 解除限制 */
   setCompareGuard: (ownDir: string | null) => void;
+  /** Compare 模式：限制下一次 Agent 執行的步數、並可中止進行中的 Agent（逾時 / Stop 用） */
+  setNextRunMaxSteps?: (n: number | null) => void;
+  cancelAgent?: () => void;
   /** 清空「任務清單」（agentTodoUpdate 的任務樹） */
   clearAgentTodos: () => void;
   /** 多次 executeAgent 呼叫間保留任務樹（避免每次切換模型時被自動清空），true = 暫停自動清空 */
@@ -60,7 +63,10 @@ export interface TeamManagerServices {
     model: string,
     prompt: string,
     onResponseChunk: (chunk: string) => void,
-    onThinkChunk?: (chunk: string) => void
+    onThinkChunk?: (chunk: string) => void,
+    onStats?: (tokens: number, tps: number) => void,
+    images?: string[],
+    signal?: AbortSignal
   ) => Promise<string>;
   ollamaChatStream: (
     baseUrl: string,
@@ -111,6 +117,8 @@ export class TeamManager {
 
   public cancel(): void {
     this._teamCancel = true;
+    // 只設旗標不會中止進行中的 Agent / 核准對話框 → 比較佇列會卡在目前這個模型直到它自己結束
+    try { this._callbacks.cancelAgent?.(); } catch { /* ignore */ }
   }
 
   private get _panel(): { webview: vscode.Webview } {
@@ -1064,11 +1072,21 @@ export class TeamManager {
 
       const execPrompt = `${prompt}\n\n【輸出規則－強制】請將本次產生的所有程式碼與檔案，全部寫入相對路徑 \`compare-results/${dirName}/\` 目錄下（呼叫 write_file 等工具時路徑請以此為前綴），不要修改或建立此目錄以外的任何檔案。禁止讀取或列出 compare-results 目錄下其他模型的資料夾，這是公平比較的規則。完成後請簡短說明你做了什麼。`;
       this._callbacks.setCompareGuard(dirName);
+      // 每個模型的預算：步數上限 + 牆鐘逾時。任一模型空轉 / 卡死都只會耗掉自己的預算，不會拖住整個佇列。
+      const cmpCfg = vscode.workspace.getConfiguration('amiAiClaw');
+      const maxSteps = Math.max(5, cmpCfg.get<number>('compareMaxSteps', 60));
+      const timeoutMin = Math.max(1, cmpCfg.get<number>('compareTimeoutMin', 15));
+      this._callbacks.setNextRunMaxSteps?.(maxSteps);
+      let timedOut = false;
+      const budgetTimer = setTimeout(() => { timedOut = true; try { this._callbacks.cancelAgent?.(); } catch { /* ignore */ } }, timeoutMin * 60_000);
       try {
         await this._callbacks.executeAgent(execPrompt, model, false);
+        if (timedOut) { origPost({ type: 'teamResponseChunk', id, chunk: `\n[逾時] 超過 ${timeoutMin} 分鐘上限，已中止並進入下一個模型。` }); }
       } catch (e) {
-        origPost({ type: 'teamResponseChunk', id, chunk: `\n[錯誤] ${e instanceof Error ? e.message : String(e)}` });
+        origPost({ type: 'teamResponseChunk', id, chunk: `\n[${timedOut ? '逾時' : '錯誤'}] ${e instanceof Error ? e.message : String(e)}` });
       } finally {
+        clearTimeout(budgetTimer);
+        this._callbacks.setNextRunMaxSteps?.(null);
         this._callbacks.setCompareGuard(null);
         this._callbacks.setDefaultTodoParent(null);
         this._callbacks.markTodoDone(modelTodoId);
@@ -1109,7 +1127,13 @@ export class TeamManager {
           evalText = await this.copilotStream(judge.slice('copilot::'.length), judgePrompt, (c) => { if (!this._teamCancel) this._panel.webview.postMessage({ type: 'teamSynthChunk', chunk: c }); });
         } else {
           const { url, model: mName } = this._services.decodeOllamaModel(judge, urls);
-          evalText = await this._services.ollamaGenerateStream(url, mName, judgePrompt, (c) => { if (!this._teamCancel) this._panel.webview.postMessage({ type: 'teamSynthChunk', chunk: c }); });
+          // 裁判呼叫先前沒有 signal / 逾時：模型卡住時整個比較永遠停在評分階段，Stop 也無效
+          const jctl = new AbortController();
+          const jWatch = setInterval(() => { if (this._teamCancel) { jctl.abort(); } }, 200);
+          const jTimeout = setTimeout(() => jctl.abort(), 5 * 60_000);
+          try {
+            evalText = await this._services.ollamaGenerateStream(url, mName, judgePrompt, (c) => { if (!this._teamCancel) this._panel.webview.postMessage({ type: 'teamSynthChunk', chunk: c }); }, undefined, undefined, undefined, jctl.signal);
+          } finally { clearInterval(jWatch); clearTimeout(jTimeout); }
         }
       } catch (e) {
         evalText = `評分失敗：${e instanceof Error ? e.message : String(e)}`;

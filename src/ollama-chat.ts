@@ -541,6 +541,8 @@ export class OllamaChatPanel {
       executeAgent: (prompt, model, recordToShortTerm, waTriggered) => this._agentExecutor.handleAgent(prompt, model, recordToShortTerm, waTriggered),
       executeTool: (name, args) => this.executeTool(name, args),
       setCompareGuard: (ownDir) => this._tools.setCompareGuard(ownDir),
+      setNextRunMaxSteps: (n) => this._agentExecutor.setNextRunMaxSteps(n),
+      cancelAgent: () => { this._agentExecutor.cancelAgent(); if (this._tools.resolvePendingPermission(false)) { this.postMessageToWebview({ type: 'permissionRequestCancel' }); } },
       clearAgentTodos: () => this._tools.clearAgentTodos(),
       suppressTodoAutoClear: (suppress) => this._tools.suppressAutoClearTodos(suppress),
       addSystemTodo: (text, parentId) => this._tools.addSystemTodo(text, parentId),

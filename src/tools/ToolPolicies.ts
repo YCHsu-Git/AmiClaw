@@ -167,6 +167,10 @@ export class ToolPolicies {
     return true;
   }
 
+  private _compareAllowDir: string | null = null;
+  /** Compare 模式：設定後，寫入 compare-results/<dir>/ 內的檔案免核准；傳 null 解除。 */
+  public setCompareAllowDir(dir: string | null): void { this._compareAllowDir = dir; }
+
   public async requestPermission(
     category: string,
     description: string,
@@ -174,6 +178,11 @@ export class ToolPolicies {
     diff?: ToolPermissionDiff,
     extra?: ToolPermissionExtra,
   ): Promise<boolean> {
+    // ── Compare 模式：模型只被允許寫入自己的 compare-results/<dir>/，該範圍內的寫入免核准，避免整個比較佇列卡在等人點擊 ──
+    if (this._compareAllowDir && category === 'write') {
+      const target = (diff?.filePath ?? extra?.paths?.[0] ?? '').replace(/\\/g, '/');
+      if (target && !target.includes('..') && target.includes(`compare-results/${this._compareAllowDir}/`)) { return true; }
+    }
     // ── Effect-based rule DSL（最優先）───────────────────────────────────────
     if (toolName) {
       const ruleCfg = vscode.workspace.getConfiguration('amiAiClaw');

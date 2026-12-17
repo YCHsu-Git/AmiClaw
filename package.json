@@ -604,6 +604,20 @@
             ],
             "description": "Team 模式角色定義，可自訂名稱、Emoji、Badge 顏色和 System Prompt。也可新增自訂角色或減少為 3 個。設定修改後需重新點擊團隊模式按鈕（🔄）刷新生效。",
             "order": 6
+          },
+          "amiAiClaw.compareMaxSteps": {
+            "type": "number",
+            "default": 60,
+            "minimum": 5,
+            "description": "模型比較：每個模型最多執行的 Agent 步數。超過即中止並進入下一個模型。",
+            "order": 7
+          },
+          "amiAiClaw.compareTimeoutMin": {
+            "type": "number",
+            "default": 15,
+            "minimum": 1,
+            "description": "模型比較：每個模型的執行時間上限（分鐘）。逾時即中止並進入下一個模型。",
+            "order": 8
           }
         }
       },
