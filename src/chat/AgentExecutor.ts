@@ -7,6 +7,7 @@ import { buildAgentSystemPrompt, buildShadowSupervisorPrompt, buildPermissionMod
 import { isAutoPilotActive } from '../autopilot';
 import { AgentCarryover } from './AgentCarryover';
 import { isRefusalResponse, isChoiceConfirmation } from './RefusalDetector';
+import { isContextOverflowError, isTransientLlmError, backoffMs, isEmptyModelResponse, ToolRepeatDetector } from './LlmResilience';
 import { TaskQueue, QueuedTask } from './TaskQueue';
 import { TaskStore } from './TaskStore';
 import { HeartbeatService } from '../services/HeartbeatService';
@@ -94,7 +95,7 @@ export interface AgentExecutorServices {
   /** 對 openai:: 相容端點預先探測/載入模型；用於在啟動階段就能改用其他候選模型，而非等到中途才失敗。 */
   preloadOpenAiCompatModel: (baseUrl: string, model: string) => Promise<{ ok: boolean; reason?: string }>;
   ollamaGetContextLength: (url: string, model: string) => Promise<number>;
-  ollamaGenerate: (url: string, model: string, prompt: string) => Promise<{ response: string; thinking?: string }>;
+  ollamaGenerate: (url: string, model: string, prompt: string, signal?: AbortSignal) => Promise<{ response: string; thinking?: string }>;
   estimateTokens: (text: string) => number;
   getCopilotMultiplierById: (id: string) => string;
   filterSensitiveInfo: (text: string) => string;
@@ -180,6 +181,17 @@ export class AgentExecutor {
   private _shadowInterventions = 0;
   private _shadowJustInjected = false; // 督促注入後跳過下一輪的確認語審查
   private _abortController = new AbortController();
+  /**
+   * 背景 LLM 工作（任務結束後的記憶摘要等）專用的取消控制器。
+   * 這類工作與使用者的下一個請求共用同一個 Ollama，若不可取消，下一個請求就得排在它後面等。
+   */
+  private _bgAbort = new AbortController();
+
+  /** 使用者開始新的請求時呼叫：中止進行中的背景 LLM 工作。 */
+  public cancelBackgroundLlm(): void {
+    this._bgAbort.abort();
+    this._bgAbort = new AbortController();
+  }
   // 有界筆記佇列：容量上限 + Error Boundary（Fix 2）
   private _notesQueue: Array<() => Promise<void>> = [];
   private _notesQueueRunning = false;
@@ -962,6 +974,7 @@ export class AgentExecutor {
     if (!this._agentMessagesBySession[this._runSessionId]) { this._agentMessagesBySession[this._runSessionId] = []; }
     this._agentCancel = false;
     this._agentProgress = 0;
+    this.cancelBackgroundLlm();
     this._abortController = new AbortController(); // 每次 Agent 執行取得新的 AbortController
     this._callbacks.setWaAgentMode(waTriggered);
     this._callbacks.postToWebview({ type: 'agentStatus', running: true });
@@ -1181,7 +1194,19 @@ export class AgentExecutor {
         this._shadowJustInjected = false;
       let _jsonToolErrRetries = 0; // retry counter for malformed tool-call JSON from Ollama
       let _forcedContinues = 0;    // 「有未完成 todo 就強制續跑」的次數；過期 / 無法完成的 todo 不能讓 agent 無限燒 token
-      for (let step = 0; step < 1000000000 && !this._agentCancel; step++) {
+      const MAX_TRANSIENT_RETRIES = 4;   // 連線中斷 / 逾時 / runner 重啟：指數退避，最多重試次數
+      let _transientRetries = 0;
+      let _ctxRetries = 0;               // context 超出後「壓縮再重試」次數
+      let _emptyRetries = 0;             // 模型回覆完全空白的重試次數
+      let _thinkOnlyRetries = 0;         // 只有思考沒有結論的督促次數
+      let _truncContinues = 0;           // 截斷後自動續寫次數
+      const _repeat = new ToolRepeatDetector();
+      let _repeatStop = false;
+      let _finishedNormally = false;
+      let _lastStep = 0;
+      const _maxSteps = Math.max(10, Number(vscode.workspace.getConfiguration('amiAiClaw').get<number>('agentMaxSteps', 500)) || 500);
+      for (let step = 0; step < _maxSteps && !this._agentCancel; step++) {
+        _lastStep = step;
         this._setExpectedProgress(`Agent 執行中 (${step + 1} 輪)…`, this._estimateAgentProgress(step, this._agentQueue.length));
         let response: AgentExecutorChatMessage | undefined;
         const isOllama = !model.startsWith('copilot::') && !isOpenAICompat;
@@ -1197,9 +1222,15 @@ export class AgentExecutor {
         let _thinkHasText = false;
         let _thinkTimerId: ReturnType<typeof setInterval> | undefined;
         const THINK_NUDGE_MS = 90_000;
+        // 等待首個 token 的進度提示：模型載入或處理很長的 prompt 時，可能很久沒有任何輸出，
+        // 先前只有「收到第一個思考片段之後」才有計時提示，這段靜默期畫面完全沒有變化。
+        const _waitStartTs = Date.now();
+        let _waitTimerId: ReturnType<typeof setInterval> | undefined;
+        const _clearWait = () => { if (_waitTimerId) { clearInterval(_waitTimerId); _waitTimerId = undefined; } };
 
         const onThinkChunk = (isOllama || isOpenAICompat)
           ? (chunk: string) => {
+              _clearWait();
               if (!_thinkStartTs) {
                 _thinkStartTs = Date.now();
                 this._callbacks.log(`[Agent onThinkChunk] first chunk len=${chunk.length} model=${model}`);
@@ -1215,6 +1246,7 @@ export class AgentExecutor {
           : undefined;
         const onTextChunk = (isOllama || isOpenAICompat)
           ? (chunk: string) => {
+              _clearWait();
               if (!_thinkHasText) {
                 _thinkHasText = true;
                 if (_thinkTimerId) { clearInterval(_thinkTimerId); _thinkTimerId = undefined; }
@@ -1229,6 +1261,13 @@ export class AgentExecutor {
             }
           : undefined;
         const openAiModel = isOpenAICompat ? model.slice('openai::'.length) : model;
+
+        if (isOllama || isOpenAICompat) {
+          _waitTimerId = setInterval(() => {
+            const sec = Math.round((Date.now() - _waitStartTs) / 1000);
+            this._callbacks.postToWebview({ type: 'agentStepProgress', text: `⏳ 等待模型回應… (${sec} 秒；載入模型或處理長上下文時可能較久)` });
+          }, 15_000);
+        }
 
         try {
           this._callbacks.log(`[Agent step=${step}] calling ${isOpenAICompat ? 'openaiCompat' : isOllama ? 'ollama' : 'copilot'} url=${baseUrl}`);
@@ -1249,12 +1288,17 @@ export class AgentExecutor {
           // 任何離開這個 catch 的路徑（break / continue / throw）都要先清掉思考計時器，
           // 否則 setInterval 會永遠每 15 秒貼一次「LLM 思考中…」
           if (_thinkTimerId) { clearInterval(_thinkTimerId); _thinkTimerId = undefined; }
+          _clearWait();
           if (isOllama || isOpenAICompat) {
             this._callbacks.postToWebview({ type: 'streamAbort' });
           }
           // 使用者按 Stop → 底層請求被中止而 reject：靜默結束，不當成錯誤
           if (this._agentCancel) { break; }
+          _clearWait();
           const message = error instanceof Error ? error.message : String(error);
+          const _restartStream = () => {
+            if (isOllama || isOpenAICompat) { this._callbacks.postToWebview({ type: 'streamStart', thinking: true }); }
+          };
           if (/does not support tools/i.test(message)) {
             this._callbacks.postToWebview({
               type: 'error',
@@ -1262,49 +1306,53 @@ export class AgentExecutor {
             });
             break;
           }
-          if (/token|limit|context|exceed/i.test(message) && this._agentMessages.length > 4) {
-            await this.autoSummarizeHistory(model, baseUrl);
-            if (isOllama || isOpenAICompat) {
-              this._callbacks.postToWebview({ type: 'streamStart', thinking: true });
-            }
-            response = model.startsWith('copilot::')
-              ? await this._services.copilotChatCallWithCts(model.slice('copilot::'.length), this._agentMessages, this._services.agentTools, this._abortController.signal)
-              : isOpenAICompat
-                ? await this._services.openaiCompatChatCallStream(baseUrl, openAiModel, this._agentMessages, this._services.agentTools, onTextChunk, onStats, onThinkChunk, this._abortController.signal)
-                : await this._services.ollamaChatCallStream(baseUrl, model, this._agentMessages, this._services.agentTools, onThinkChunk, onTextChunk, onStats, this._abortController.signal);
-          } else if (/invalid tool call|unexpected end of json|malformed.*tool|tool.*json|json.*parse/i.test(message) && _jsonToolErrRetries < 5) {
+          if (/invalid tool call|unexpected end of json|malformed.*tool|tool.*json|json.*parse/i.test(message) && _jsonToolErrRetries < 5) {
+            // 模型自己產生了壞掉的 tool-call JSON：不是限流，不需要久等。短暫退避後重試（取樣有隨機性，通常下一次就正常）
+            const wait = backoffMs(_jsonToolErrRetries, 2000, 15000);
             _jsonToolErrRetries++;
-            this._callbacks.log(`[Agent] Ollama tool-call JSON 錯誤，第 ${_jsonToolErrRetries}/5 次重試，等待 100s… (${message.slice(0, 120)})`);
-            this._callbacks.postToWebview({ type: 'agentStepProgress', text: `⚠️ 模型 tool-call JSON 格式錯誤，100s 後重試 (${_jsonToolErrRetries}/5)…` });
-            await this._sleepCancelable(100_000);
+            this._callbacks.log(`[Agent] Ollama tool-call JSON 錯誤，第 ${_jsonToolErrRetries}/5 次重試，等待 ${Math.round(wait / 1000)}s… (${message.slice(0, 120)})`);
+            this._callbacks.postToWebview({ type: 'agentStepProgress', text: `⚠️ 模型 tool-call JSON 格式錯誤，${Math.round(wait / 1000)}s 後重試 (${_jsonToolErrRetries}/5)…` });
+            await this._sleepCancelable(wait);
             if (this._agentCancel) break;
-            if (isOllama || isOpenAICompat) {
-              this._callbacks.postToWebview({ type: 'streamStart', thinking: true });
-            }
-            // continue loop — step 不遞增，不 throw
+            _restartStream();
             continue;
-          } else if (/no user query found/i.test(message)) {
+          }
+          if (/no user query found/i.test(message)) {
             // Qwen3/Llama4 Jinja template requires a user message; inject one and retry
             this._callbacks.log(`[Agent] Jinja 模板缺少 user 訊息，注入繼續指令重試`);
             this._callbacks.postToWebview({ type: 'agentStepProgress', text: '⚠️ 模型要求 user 訊息，注入繼續指令重試…' });
             const lastUser = [...this._agentMessages].reverse().find(m => m.role === 'user');
             const task = typeof lastUser?.content === 'string' ? lastUser.content.slice(0, 200) : '';
             this._agentMessages.push({ role: 'user', content: `請根據工具結果繼續執行任務：${task || '根據上下文繼續'}` });
-            if (isOllama || isOpenAICompat) {
-              this._callbacks.postToWebview({ type: 'streamStart', thinking: true });
-            }
-            response = model.startsWith('copilot::')
-              ? await this._services.copilotChatCallWithCts(model.slice('copilot::'.length), this._agentMessages, this._services.agentTools, this._abortController.signal)
-              : isOpenAICompat
-                ? await this._services.openaiCompatChatCallStream(baseUrl, openAiModel, this._agentMessages, this._services.agentTools, onTextChunk, onStats, onThinkChunk, this._abortController.signal)
-                : await this._services.ollamaChatCallStream(baseUrl, model, this._agentMessages, this._services.agentTools, onThinkChunk, onTextChunk, onStats, this._abortController.signal);
-          } else {
-            throw error;
+            _restartStream();
+            continue;
           }
+          if (isContextOverflowError(message) && this._agentMessages.length > 4 && _ctxRetries < 2) {
+            // 強制壓縮（先前不帶 force：歷史低於門檻時什麼都不做，重試必然再失敗），之後回到迴圈頂端用正常的 try/catch 重新呼叫
+            _ctxRetries++;
+            this._callbacks.postToWebview({ type: 'agentStepProgress', text: `⚠️ context 超出上限，壓縮歷史後重試 (${_ctxRetries}/2)…` });
+            await this.autoSummarizeHistory(model, baseUrl, true);
+            _restartStream();
+            continue;
+          }
+          if (isTransientLlmError(message) && _transientRetries < MAX_TRANSIENT_RETRIES) {
+            // 連線中斷 / 逾時 / runner 重啟：先前這類錯誤會直接 throw 結束整個任務
+            const wait = backoffMs(_transientRetries);
+            _transientRetries++;
+            this._callbacks.log(`[Agent] 暫時性錯誤，第 ${_transientRetries}/${MAX_TRANSIENT_RETRIES} 次重試，等待 ${Math.round(wait / 1000)}s：${message.slice(0, 160)}`);
+            this._callbacks.postToWebview({ type: 'agentStepProgress', text: `⚠️ 模型連線問題（${message.slice(0, 60)}），${Math.round(wait / 1000)}s 後重試 (${_transientRetries}/${MAX_TRANSIENT_RETRIES})…` });
+            await this._sleepCancelable(wait);
+            if (this._agentCancel) break;
+            _restartStream();
+            continue;
+          }
+          throw error;
         }
 
         // 清除思考計時器（正常輸出或錯誤均清除）
         if (_thinkTimerId) { clearInterval(_thinkTimerId); _thinkTimerId = undefined; }
+        _clearWait();
+        if (response) { _transientRetries = 0; _ctxRetries = 0; }
 
         if (!response) {
           if (isOllama || isOpenAICompat) {
@@ -1314,6 +1362,7 @@ export class AgentExecutor {
         }
 
         if (response.tool_calls && response.tool_calls.length > 0) {
+          _emptyRetries = 0; _thinkOnlyRetries = 0;
           if (isOllama || isOpenAICompat) {
             this._callbacks.postToWebview({ type: 'streamAbort' });
           }
@@ -1333,6 +1382,16 @@ export class AgentExecutor {
             if (args === null) {
               this._agentMessages.push({ role: 'tool', content: '錯誤：工具參數不是合法的 JSON 物件（可能被截斷），請重新呼叫並提供正確參數。', tool_call_id: toolCall.id ?? fn.name });
               continue;
+            }
+            // 重複呼叫偵測：同一工具＋同樣參數在近 12 次內出現 8 次 → 判定陷入迴圈並停止；4 次起每次都提醒改變做法
+            const _rep = _repeat.record(fn.name, args);
+            if (_rep.verdict === 'stop') {
+              this._agentMessages.push({ role: 'tool', content: `錯誤：你已重複呼叫 ${fn.name}（相同參數）${_rep.count} 次，任務已中止以避免無限迴圈。`, tool_call_id: toolCall.id ?? fn.name });
+              _repeatStop = true;
+              continue;
+            }
+            if (_rep.verdict === 'warn') {
+              pendingNudges.push(`你已用相同參數重複呼叫 ${fn.name} ${_rep.count} 次，結果不會改變。請改用不同的方法或參數；若確認無法完成，請直接說明原因並結束。`);
             }
             this._callbacks.postToWebview({
               type: 'agentStep',
@@ -1417,6 +1476,10 @@ export class AgentExecutor {
               });
             }
           }
+          if (_repeatStop) {
+            this._callbacks.postToWebview({ type: 'error', text: 'Agent 已中止：偵測到重複呼叫相同工具與參數（疑似陷入迴圈）。請調整任務描述，或換一個模型再試。' });
+            break;
+          }
           for (const nudge of pendingNudges) { this._agentMessages.push({ role: 'user', content: nudge }); }
           // Qwen3/Llama4 Jinja templates require a user message; inject one if last is 'tool'
           if (this._agentMessages[this._agentMessages.length - 1]?.role === 'tool') {
@@ -1432,8 +1495,27 @@ export class AgentExecutor {
         })();
         const text = thinkContent ? rawText.replace(/^<think>[\s\S]*?<\/think>\s*/, '') : rawText;
 
+        // 完全空白（沒有文字、沒有思考、沒有 tool call）：先前沒有任何分支處理，會直接 break 讓任務靜默結束
+        if (isEmptyModelResponse(text, thinkContent, 0)) {
+          this._callbacks.postToWebview({ type: 'streamEnd' });
+          if (_emptyRetries < 3) {
+            const wait = backoffMs(_emptyRetries, 2000, 10000);
+            _emptyRetries++;
+            this._callbacks.log(`[Agent step=${step}] 模型回覆空白，第 ${_emptyRetries}/3 次重試（等待 ${Math.round(wait / 1000)}s）`);
+            this._callbacks.postToWebview({ type: 'agentStepProgress', text: `⚠️ 模型回覆空白，${Math.round(wait / 1000)}s 後重試 (${_emptyRetries}/3)…` });
+            await this._sleepCancelable(wait);
+            if (this._agentCancel) break;
+            // 不把空的 assistant 訊息放進歷史；補一則 user 提示改變輸入，避免再得到同樣的空輸出
+            this._agentMessages.push({ role: 'user', content: '你上一輪沒有輸出任何內容。請根據目前的工具結果與任務繼續：需要資訊就呼叫工具，否則直接給出結論。' });
+            continue;
+          }
+          this._callbacks.postToWebview({ type: 'error', text: '模型連續 3 次回覆空白，Agent 已停止。常見原因：對話超出 context 視窗（可調低 amiAiClaw.numCtx 以外的內容或開新對話）、VRAM 不足、或模型不支援 tools。請換一個模型或開新對話後再試。' });
+          break;
+        }
+        _emptyRetries = 0;
+
         // 思考完成但無文字輸出：督促 LLM 根據思考結果直接給出結論
-        if (isOllama && !text.trim() && thinkContent.trim()) {
+        if (isOllama && !text.trim() && thinkContent.trim() && _thinkOnlyRetries++ < 3) {
           this._callbacks.postToWebview({ type: 'streamEnd' });
           this._callbacks.postToWebview({ type: 'agentStepProgress', text: '\uD83E\uDD14 思考完成但無文字輸出，督促 LLM 給出結論…' });
           this._agentMessages.push({
@@ -1453,7 +1535,7 @@ export class AgentExecutor {
         }
 
         // ── 截斷偵測：finish_reason/done_reason=length，自動續寫 ──
-        if (response.truncated && text.trim() && step < 8) {
+        if (response.truncated && text.trim() && _truncContinues++ < 5) {
           this._callbacks.log(`AgentExecutor: 偵測到截斷回覆（step=${step}），注入續寫指令`);
           this._callbacks.postToWebview({ type: 'agentStepProgress', text: '✂️ 回覆被截斷，自動續寫…' });
           // 先保留被截斷的 assistant 內容，續寫指令才有可接續的上下文
@@ -1534,12 +1616,13 @@ export class AgentExecutor {
             shadowRunning: true,
             lastActivity: `影子督促第${this._shadowInterventions + 1}次審查中`,
           });
-          // null = 超時或失敗，等 100s 重試，最多 3 次
+          // null = 超時或失敗：先前每次等 100s 再試、最多 3 次，加上每次最長 300s，最壞情況約 18 分鐘毫無動靜。
+          // 現在逾時會真正中止請求，只重試一次、等 5s。
           let verdict = await this._runShadowSupervisor(expandedPrompt, finalText, shadowModel, shadowBaseUrl, shadowIsOpenAICompat, _pendingTodos);
-          for (let _shadowRetry = 1; verdict === null && _shadowRetry < 3; _shadowRetry++) {
-            this._callbacks.log(`[ShadowSupervisor] 第 ${_shadowRetry} 次重試，等待 100s…`);
-            this._callbacks.postToWebview({ type: 'agentStepProgress', text: `🕵️ 影子督促無回應，100s 後重試 (${_shadowRetry}/3)…` });
-            await new Promise(r => setTimeout(r, 100000));
+          for (let _shadowRetry = 1; verdict === null && _shadowRetry < 2 && !this._agentCancel; _shadowRetry++) {
+            this._callbacks.log(`[ShadowSupervisor] 第 ${_shadowRetry} 次重試，等待 5s…`);
+            this._callbacks.postToWebview({ type: 'agentStepProgress', text: `🕵️ 影子督促無回應，5s 後重試 (${_shadowRetry}/1)…` });
+            await this._sleepCancelable(5000);
             if (this._agentCancel) break;
             verdict = await this._runShadowSupervisor(expandedPrompt, finalText, shadowModel, shadowBaseUrl, shadowIsOpenAICompat, _pendingTodos);
           }
@@ -1600,7 +1683,11 @@ export class AgentExecutor {
           });
           continue;
         }
+        _finishedNormally = true;
         break;
+      }
+      if (!_finishedNormally && !this._agentCancel && _lastStep + 1 >= _maxSteps) {
+        this._callbacks.postToWebview({ type: 'error', text: `Agent 已達步數上限（${_maxSteps} 步）而停止。可在設定 amiAiClaw.agentMaxSteps 調高，或將任務拆小後繼續。` });
       }
     } catch (error) {
       _agentFailed = true;
@@ -1668,7 +1755,9 @@ export class AgentExecutor {
     // 各排一次背景 LLM 呼叫，與使用者下一個請求搶資源，Copilot / OpenAI 還會白耗額度）
     const rt = this._rtFor(sessionKey);   // 背景執行時使用者可能已切到別的對話：不能讀「現在顯示中」那個的計數
     if (rt.toolCalls - rt.lastLlm < AgentExecutor.LLM_MEMORY_MIN_CALLS) { return; }
+    const _prevLastLlm = rt.lastLlm;
     rt.lastLlm = rt.toolCalls;
+    const bgSignal = this._bgAbort.signal;
 
     // 集近期訊息，跳過 system，截斷大型 tool 結果（用排程時鎖定的 session，而不是此刻顯示中的那個）
     const recentMsgs = (this._agentMessagesBySession[sessionKey] ?? [])
@@ -1716,12 +1805,16 @@ export class AgentExecutor {
         );
         raw = res.content ?? '';
       } else {
-        const res = await this._services.ollamaGenerate(baseUrl, model, prompt);
+        const res = await this._services.ollamaGenerate(baseUrl, model, prompt, bgSignal);
         raw = res.response ?? '';
       }
-    } catch { return; }
+    } catch {
+      // 被新請求中止時，把計數還原，下次仍會重新排程這次摘要
+      if (bgSignal.aborted) { rt.lastLlm = _prevLastLlm; }
+      return;
+    }
 
-    if (!raw.trim()) { return; }
+    if (!raw.trim() || bgSignal.aborted) { return; }
 
     const ts = new Date().toISOString().replace('T', ' ').slice(0, 16);
     // 寫成結構化筆記中的獨立區段（withLlmSection），不再整份覆寫：先前這裡會把 buildSessionNotes 的 Task / Errors 等區段全部洗掉
@@ -1839,7 +1932,14 @@ export class AgentExecutor {
       return { complete: false, missing, nextInstruction: '請繼續完成剩餘工作。' };
     }
 
-    const TIMEOUT_MS = 300000;
+    const _cfgTimeout = Number(vscode.workspace.getConfiguration('amiAiClaw').get<number>('shadowTimeoutSec', 180));
+    const TIMEOUT_MS = (Number.isFinite(_cfgTimeout) && _cfgTimeout >= 30 ? _cfgTimeout : 180) * 1000;
+    // 逾時 / 使用者 Stop 時要真的中止底層 HTTP 請求；先前只用 Promise.race 放棄等待，Ollama 仍在背景生成，
+    // 後面的主請求會排在這個「殭屍生成」後面。
+    const shadowAbort = new AbortController();
+    const onRunAbort = () => shadowAbort.abort();
+    if (this._abortController.signal.aborted) { shadowAbort.abort(); }
+    else { this._abortController.signal.addEventListener('abort', onRunAbort, { once: true }); }
     const prompt = buildShadowSupervisorPrompt(task.slice(0, 1200), finalAnswer.slice(0, 4000), pendingTodos);
 
     const doCall = async (): Promise<{ complete: boolean; missing: string; nextInstruction: string } | null> => {
@@ -1853,7 +1953,7 @@ export class AgentExecutor {
           );
           raw = res.content ?? '';
         } else {
-          const res = await this._services.ollamaGenerate(baseUrl, model, prompt);
+          const res = await this._services.ollamaGenerate(baseUrl, model, prompt, shadowAbort.signal);
           raw = res.response ?? '';
         }
       } catch (e) {
@@ -1884,13 +1984,17 @@ export class AgentExecutor {
     let _timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     const timeoutPromise = new Promise<null>(resolve => {
       _timeoutHandle = setTimeout(() => {
-        this._callbacks.log('[ShadowSupervisor] 超時 (>300s)，降級單人格');
+        this._callbacks.log(`[ShadowSupervisor] 超時 (>${Math.round(TIMEOUT_MS / 1000)}s)，中止請求並降級`);
+        shadowAbort.abort();
         resolve(null);
       }, TIMEOUT_MS);
     });
-    const result = await Promise.race([doCall(), timeoutPromise]);
-    clearTimeout(_timeoutHandle);
-    return result;
+    try {
+      return await Promise.race([doCall(), timeoutPromise]);
+    } finally {
+      clearTimeout(_timeoutHandle);
+      this._abortController.signal.removeEventListener('abort', onRunAbort);
+    }
   }
 
   public async startAuto(initialPrompt: string, modelOverride?: string): Promise<void> {

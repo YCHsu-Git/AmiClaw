@@ -647,6 +647,7 @@ export class OllamaChatPanel {
       try {
         switch (message.type) {
           case 'send':
+            this._agentExecutor.cancelBackgroundLlm();   // 使用者送出新問題：中止背景 LLM 工作，避免排在它後面等
             OllamaChatPanel.log(`[Route] send (Ask模式) model=${message.model ?? '(none)'} modeSelect=${(message as Record<string,unknown>)._dbgModeSelect ?? '?'} agentMode=${(message as Record<string,unknown>)._dbgAgentMode ?? '?'}`);
             await this._queryEngine.handleSend(message.prompt, message.model, message.sessionId, message.images as string[] | undefined);
             break;
@@ -724,6 +725,8 @@ export class OllamaChatPanel {
           case 'agentStop':
             this._agentExecutor.cancelAgent();
             this._tools.cancelPendingAskUser();
+            // Stop 時若有待核准對話框，視為拒絕並關閉；否則 agent 會卡在 await 核准，之後所有核准請求也都排在它後面
+            if (this._tools.resolvePendingPermission(false)) { this.postMessageToWebview({ type: 'permissionRequestCancel' }); }
             this._queryEngine.cancelSend();
             // webview 的 Stop 鈕只送 agentStop：Team / Debate / 自主連續模式也要一併停止
             // （debateStop 先前沒有任何地方會送；自主模式只被中斷當前 tick，2.5 秒後又開始下一個）
@@ -1582,6 +1585,7 @@ export class OllamaChatPanel {
   public dispose() {
     if (this._disposed) { return; }
     this._disposed = true;
+    try { this._tools.resolvePendingPermission(false); } catch { /* ignore */ }
     try { this._wa.dispose(); } catch { /* ignore */ }
     // 面板關閉 / 擴充停用時，把尚在 debounce 中的歷史與 Agent 訊息立即寫出，避免最後 0.5～2 秒的內容遺失
     for (const t of [this._persistTimer, this._agentPersistTimer]) { if (t) { clearTimeout(t); } }

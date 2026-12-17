@@ -1206,6 +1206,7 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           else if (msg.type === 'permissionRequest') { showPermissionBar(msg.category, msg.description, msg.forceConfirm, msg.diff); }
           else if (msg.type === 'askUserRequest') { showAskUserBar(msg.id, msg.question, msg.options, msg.allowFreeform); }
           else if (msg.type === 'askUserCancel') { hideAskUserBar(); }
+          else if (msg.type === 'permissionRequestCancel') { hidePermissionBar(); }
           else if (msg.type === 'fileModified') {
             _fileMods.unshift({ filePath: msg.filePath, op: msg.op, ts: msg.ts || Date.now(), linesAdded: msg.linesAdded, linesRemoved: msg.linesRemoved, patch: msg.patch || '' });
             // 新項目插在最前面：已勾選的 index 必須同步 +1，否則勾選會悄悄位移到別的檔案（批次開啟 / 移除就會作用在錯的檔案上）

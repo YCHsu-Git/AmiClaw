@@ -55,6 +55,22 @@ export function getOllamaOptions(): { options?: { num_ctx: number } } {
   return n > 0 ? { options: { num_ctx: n } } : {};
 }
 
+/**
+ * 模型常駐時間（keep_alive）。Ollama 預設 5 分鐘閒置就卸載模型，下一次請求要重新載入（32K context 時可能很久，
+ * 畫面上看起來就像「停住」）。每次請求都帶同一個值，也讓閒置時間以最後一次請求為準。留空＝沿用伺服器預設。
+ */
+export function getOllamaKeepAlive(): { keep_alive?: string | number } {
+  const t = String(vscode.workspace.getConfiguration('amiAiClaw').get<string>('keepAlive', '30m') ?? '').trim();
+  if (!t) { return {}; }
+  return { keep_alive: /^-?\d+$/.test(t) ? Number(t) : t };
+}
+
+/** 串流輸出開始後，連續多久沒有新資料就判定中斷（毫秒）。 */
+export function getStreamIdleMs(): number {
+  const n = Number(vscode.workspace.getConfiguration('amiAiClaw').get<number>('llmStreamIdleTimeoutSec', 180));
+  return (Number.isFinite(n) && n >= 30 ? Math.floor(n) : 180) * 1000;
+}
+
 // ── Abort helper ──────────────────────────────────────────────────────────────
 
 /**
@@ -202,7 +218,7 @@ export function ollamaGetModelContextLength(baseUrl: string, model: string): Pro
 export function ollamaWarmupModel(baseUrl: string, model: string): void {
   try {
     const url = new URL('/api/generate', baseUrl);
-    const body = JSON.stringify({ model, prompt: '', keep_alive: 600, ...getOllamaOptions() });
+    const body = JSON.stringify({ model, prompt: '', ...getOllamaOptions(), keep_alive: 600, ...getOllamaKeepAlive() });
     const protocol = url.protocol === 'https:' ? https : http;
     const req = protocol.request({
       hostname: url.hostname,
@@ -295,7 +311,7 @@ export function ollamaChatCall(baseUrl: string, model: string, messages: ChatMes
   return new Promise((resolve, reject) => {
     try {
       const url = new URL('/api/chat', baseUrl);
-      const body = JSON.stringify({ model, messages, tools, stream: false, ...getOllamaThinkParam(model), ...getOllamaOptions() });
+      const body = JSON.stringify({ model, messages, tools, stream: false, ...getOllamaThinkParam(model), ...getOllamaOptions(), ...getOllamaKeepAlive() });
       const protocol = url.protocol === 'https:' ? https : http;
       const req = protocol.request({
         hostname: url.hostname,
@@ -340,7 +356,7 @@ export function ollamaChatCallStream(
   return new Promise((resolve, reject) => {
     try {
       const url = new URL('/api/chat', baseUrl);
-      const bodyObj: Record<string, unknown> = { model, messages, stream: true, ...(tools.length > 0 ? { tools } : {}), ...getOllamaThinkParam(model), ...getOllamaOptions() };
+      const bodyObj: Record<string, unknown> = { model, messages, stream: true, ...(tools.length > 0 ? { tools } : {}), ...getOllamaThinkParam(model), ...getOllamaOptions(), ...getOllamaKeepAlive() };
       const body = JSON.stringify(bodyObj);
       const protocol = url.protocol === 'https:' ? https : http;
       let lineBuffer = '';
@@ -348,6 +364,18 @@ export function ollamaChatCallStream(
       let accThinking = '';
       let finalToolCalls: unknown[] | undefined;
       let wasTruncated = false;
+      // 分段逾時：收到第一筆資料前（模型載入 / 處理很長的 prompt）最多等 FIRST_MS；
+      // 開始輸出後若連續 IDLE_MS 沒有新資料，就判定輸出中斷。先前一律 600s 閒置，輸出到一半卡住要等 10 分鐘才發現。
+      const FIRST_MS = 600000;
+      const IDLE_MS = getStreamIdleMs();
+      let gotData = false;
+      let watchdog: ReturnType<typeof setTimeout> | undefined;
+      const armWatchdog = () => {
+        if (watchdog) { clearTimeout(watchdog); }
+        watchdog = setTimeout(() => {
+          req.destroy(new Error(gotData ? `模型輸出中斷（${Math.round(IDLE_MS / 1000)}s 無新 token）` : 'Agent 呼叫逾時 (600s 未收到回應)'));
+        }, gotData ? IDLE_MS : FIRST_MS);
+      };
       const req = protocol.request({
         hostname: url.hostname,
         port: url.port ? parseInt(url.port, 10) : (url.protocol === 'https:' ? 443 : 11434),
@@ -366,32 +394,42 @@ export function ollamaChatCallStream(
         }
         res.setEncoding('utf8');
         let streamError: string | null = null;
+        let sawDone = false;
+        const handleLine = (t: string) => {
+          try {
+            const json = JSON.parse(t) as Record<string, unknown>;
+            if (json.error) { const e = json.error; streamError = typeof e === 'string' ? e : ((e as Record<string, unknown>).message as string | undefined) ?? JSON.stringify(e); return; }
+            const msgFrag = json.message as (ChatMessage & { thinking?: string }) | undefined;
+            if (msgFrag) {
+              if (msgFrag.thinking) { accThinking += msgFrag.thinking; if (onThinkChunk) onThinkChunk(msgFrag.thinking); }
+              if (msgFrag.content) { accContent += msgFrag.content; if (onTextChunk) onTextChunk(msgFrag.content); }
+              if (msgFrag.tool_calls && Array.isArray(msgFrag.tool_calls) && msgFrag.tool_calls.length > 0) { finalToolCalls = (finalToolCalls ?? []).concat(msgFrag.tool_calls); }
+            }
+            if (json.done) {
+              sawDone = true;
+              if ((json.done_reason as string | undefined) === 'length') wasTruncated = true;
+              const ec = json.eval_count as number | undefined;
+              const ed = json.eval_duration as number | undefined;
+              if (onStats && ec && ed && ed > 0) onStats(ec, ec / (ed / 1e9));
+            }
+          } catch { /* partial */ }
+        };
         res.on('data', (data: string) => {
+          gotData = true; armWatchdog();   // 有新資料就重設「輸出中斷」計時
           lineBuffer += data;
           const lines = lineBuffer.split('\n');
           lineBuffer = lines.pop() ?? '';
           for (const line of lines) {
             const t = line.trim(); if (!t) continue;
-            try {
-              const json = JSON.parse(t) as Record<string, unknown>;
-              if (json.error) { const e = json.error; streamError = typeof e === 'string' ? e : ((e as Record<string, unknown>).message as string | undefined) ?? JSON.stringify(e); return; }
-              const msgFrag = json.message as (ChatMessage & { thinking?: string }) | undefined;
-              if (msgFrag) {
-                if (msgFrag.thinking) { accThinking += msgFrag.thinking; if (onThinkChunk) onThinkChunk(msgFrag.thinking); }
-                if (msgFrag.content) { accContent += msgFrag.content; if (onTextChunk) onTextChunk(msgFrag.content); }
-                if (msgFrag.tool_calls && Array.isArray(msgFrag.tool_calls) && msgFrag.tool_calls.length > 0) { finalToolCalls = (finalToolCalls ?? []).concat(msgFrag.tool_calls); }
-              }
-              if (json.done) {
-                if ((json.done_reason as string | undefined) === 'length') wasTruncated = true;
-                const ec = json.eval_count as number | undefined;
-                const ed = json.eval_duration as number | undefined;
-                if (onStats && ec && ed && ed > 0) onStats(ec, ec / (ed / 1e9));
-              }
-            } catch { /* partial */ }
+            handleLine(t);
           }
         });
         res.on('end', () => {
+          // 最後一行若沒有換行結尾，先前會被丟掉（連 done 訊號一起）
+          if (lineBuffer.trim()) { handleLine(lineBuffer.trim()); lineBuffer = ''; }
           if (streamError) { reject(new Error('Ollama 錯誤：' + streamError)); return; }
+          // 連線被乾淨地關閉、但從未收到 done：代表生成中途被截斷（例如 runner 重啟），不能當成完整回覆
+          if (!sawDone) { reject(new Error('Ollama 連線中斷（未收到完成訊號）')); return; }
           if (finalToolCalls && finalToolCalls.length > 0) {
             resolve({ role: 'assistant', content: accContent || null, tool_calls: finalToolCalls as ChatMessage['tool_calls'] });
           } else {
@@ -408,7 +446,8 @@ export function ollamaChatCallStream(
         res.on('close', () => { if (!res.complete) reject(new Error('Ollama 連線中斷（回應未完成）')); });
       });
       req.on('error', (e: NodeJS.ErrnoException) => reject(ollamaConnectError(new URL(baseUrl).hostname, e)));
-      req.setTimeout(600000, () => { req.destroy(new Error('Agent 呼叫逾時 (600s)')); });
+      req.on('close', () => { if (watchdog) { clearTimeout(watchdog); watchdog = undefined; } });
+      armWatchdog();
       attachAbort(req, signal);
       req.write(body); req.end();
     } catch (e) { reject(e); }
@@ -422,7 +461,7 @@ export function ollamaGenerate(baseUrl: string, model: string, prompt: string, s
     try {
       const url = new URL('/api/generate', baseUrl);
       const params: Record<string, unknown> = { model, prompt, stream: false };
-      Object.assign(params, getOllamaThinkParam(model), getOllamaOptions());
+      Object.assign(params, getOllamaThinkParam(model), getOllamaOptions(), getOllamaKeepAlive());
       const body = JSON.stringify(params);
       const protocol = url.protocol === 'https:' ? https : http;
       const req = protocol.request({
@@ -502,7 +541,7 @@ export function ollamaGenerateStream(
     try {
       const url = new URL('/api/generate', baseUrl);
       const params: Record<string, unknown> = { model, prompt, stream: true };
-      Object.assign(params, getOllamaThinkParam(model), getOllamaOptions());
+      Object.assign(params, getOllamaThinkParam(model), getOllamaOptions(), getOllamaKeepAlive());
       if (images && images.length > 0) { params.images = images; }
       const body = JSON.stringify(params);
       const protocol = url.protocol === 'https:' ? https : http;
@@ -585,7 +624,7 @@ export function ollamaChatStream(
     try {
       const url = new URL('/api/chat', baseUrl);
       const params: Record<string, unknown> = { model, messages, stream: true };
-      Object.assign(params, getOllamaThinkParam(model), getOllamaOptions());
+      Object.assign(params, getOllamaThinkParam(model), getOllamaOptions(), getOllamaKeepAlive());
       const body = JSON.stringify(params);
       const protocol = url.protocol === 'https:' ? https : http;
       let lineBuffer = '';

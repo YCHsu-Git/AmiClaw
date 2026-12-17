@@ -118,7 +118,26 @@ export class ToolPolicies {
 
   private _askUser(category: string, description: string, forceConfirm: boolean, diff?: ToolPermissionDiff): Promise<boolean> {
     const run = () => new Promise<boolean>((resolve) => {
-      this._pendingPermission = resolve;
+      let done = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      // 任何結案路徑（使用者回應 / Stop / 面板關閉 / 逾時）都走這裡，確保 promise 一定會 settle，
+      // 否則後面串接的所有核准請求都會永遠等不到。
+      const finish = (allow: boolean) => {
+        if (done) { return; }
+        done = true;
+        if (timer) { clearTimeout(timer); timer = undefined; }
+        if (this._pendingPermission === finish) { this._pendingPermission = null; }
+        resolve(allow);
+      };
+      const timeoutMin = Number(vscode.workspace.getConfiguration('amiAiClaw').get<number>('permissionTimeoutMin', 15));
+      if (Number.isFinite(timeoutMin) && timeoutMin > 0) {
+        timer = setTimeout(() => {
+          this._cb.log(`[Permission] ${category} 核准請求逾時（${timeoutMin} 分鐘無回應），自動拒絕`);
+          this._cb.postToWebview({ type: 'permissionRequestCancel' });
+          finish(false);
+        }, timeoutMin * 60_000);
+      }
+      this._pendingPermission = finish;
       this._cb.postToWebview({ type: 'permissionRequest', category, description, forceConfirm, diff });
     });
     const p = this._permissionChain.then(run, run);

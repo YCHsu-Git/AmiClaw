@@ -319,6 +319,35 @@
             "default": "",
             "description": "（選填）Jira API Token（Cloud）或 Personal Access Token（Server/DC）。已安裝 atlascode 時不需要設定。"
           },
+          "amiAiClaw.permissionTimeoutMin": {
+            "type": "number",
+            "default": 15,
+            "minimum": 0,
+            "description": "工具核准對話框的等待上限（分鐘）。逾時視為拒絕，避免無人在場時 Agent 永遠卡住。0 表示不逾時。"
+          },
+          "amiAiClaw.agentMaxSteps": {
+            "type": "number",
+            "default": 500,
+            "minimum": 10,
+            "description": "單次 Agent 任務最多執行的步數（每次呼叫模型算一步）。達到上限會停止並提示，避免無限迴圈燒資源。"
+          },
+          "amiAiClaw.shadowTimeoutSec": {
+            "type": "number",
+            "default": 180,
+            "minimum": 30,
+            "description": "影子督促單次審查的逾時秒數。逾時會真正中止請求並降級為單人格。"
+          },
+          "amiAiClaw.keepAlive": {
+            "type": "string",
+            "default": "30m",
+            "description": "每次請求帶給 Ollama 的 keep_alive（例如 30m、2h、-1 為永久）。避免閒置 5 分鐘後模型被卸載、下次請求重新載入而看似停住。留空則沿用伺服器預設。"
+          },
+          "amiAiClaw.llmStreamIdleTimeoutSec": {
+            "type": "number",
+            "default": 180,
+            "minimum": 30,
+            "description": "模型開始輸出後，連續多少秒沒有新資料就判定輸出中斷並自動重試。（開始輸出之前的等待上限固定為 600 秒，涵蓋模型載入與長 prompt 處理。）"
+          },
           "amiAiClaw.pairing.tailscaleOnly": {
             "type": "boolean",
             "default": true,
