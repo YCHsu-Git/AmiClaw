@@ -20,6 +20,15 @@ interface PropSchema {
 }
 interface Section { title: string; order?: number; properties: Record<string, PropSchema> }
 
+/** 預設顯示的常用設定（其餘歸為「進階」，由面板上的開關展開）與易讀名稱 */
+const BASIC: Record<string, string> = {
+  urls: 'Ollama 伺服器位址', model: '預設模型', numCtx: '上下文長度', thinkingLevel: '思考程度',
+  sendKey: '送出訊息按鍵', systemPrompt: '角色設定',
+  contextDepth: '專案分析深度', autoMemoryEnabled: '自動記憶',
+  agentAutoApproveWrite: '自動允許寫入檔案', autoPilotEnabled: 'AutoPilot 自動核准',
+  'pairing.tailscaleOnly': '手機配對：僅限 Tailscale', 'pairing.port': '手機配對：連接埠',
+};
+
 let panel: vscode.WebviewPanel | undefined;
 
 function loadSections(ctx: vscode.ExtensionContext): Section[] {
@@ -41,6 +50,8 @@ function buildModel(ctx: vscode.ExtensionContext) {
         const modified = ins?.globalValue !== undefined || ins?.workspaceValue !== undefined;
         return {
           key,
+          label: BASIC[key] ?? key,
+          basic: key in BASIC,
           type: s.enum ? 'enum' : (type ?? 'string'),
           desc: s.markdownDescription ?? s.description ?? '',
           deprecated: s.deprecationMessage ?? '',
@@ -119,7 +130,7 @@ function buildHtml(nonce: string, csp: string): string {
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${csp} 'nonce-${nonce}'; script-src 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style nonce="${nonce}">
-body{margin:0;font-family:var(--vscode-font-family);color:var(--vscode-foreground);background:var(--vscode-editor-background);display:flex;height:100vh}
+body{margin:0;font-size:14px;font-family:var(--vscode-font-family);color:var(--vscode-foreground);background:var(--vscode-editor-background);display:flex;height:100vh}
 nav{width:200px;border-right:1px solid var(--vscode-panel-border);padding:12px 0;overflow:auto;flex:none}
 nav a{display:block;padding:7px 16px;cursor:pointer;color:var(--vscode-foreground)}
 nav a:hover{background:var(--vscode-list-hoverBackground)}
@@ -134,7 +145,7 @@ h2{margin:22px 0 6px;font-size:1.25em;font-weight:600}
 .item{padding:12px 0 12px 12px;border-left:3px solid transparent;border-bottom:1px solid var(--vscode-panel-border)}
 .item.mod{border-left-color:var(--vscode-gitDecoration-modifiedResourceForeground,#e2c08d)}
 .name{font-weight:600}.key{opacity:.55;font-size:.85em;margin-left:8px;font-family:var(--vscode-editor-font-family)}
-.desc{opacity:.8;margin:4px 0 8px;white-space:pre-wrap;line-height:1.45}
+.desc{color:var(--vscode-descriptionForeground);margin:4px 0 8px;white-space:pre-wrap;line-height:1.6;max-width:720px}.more{color:var(--vscode-textLink-foreground);cursor:pointer;margin-left:6px;white-space:nowrap}.adv{display:flex;align-items:center;gap:6px;white-space:nowrap}.item{padding:16px 0 16px 14px}.cnt{opacity:.55;font-size:.85em;margin-left:6px}
 .ctl{display:flex;gap:8px;align-items:flex-start}
 .ctl input[type=text],.ctl input[type=password],.ctl input[type=number],.ctl select{width:min(520px,100%)}
 .ctl textarea{width:min(520px,100%);min-height:70px;font-family:var(--vscode-editor-font-family)}
@@ -143,10 +154,10 @@ h2{margin:22px 0 6px;font-size:1.25em;font-weight:600}
 .empty{opacity:.6;padding:30px 0}
 </style></head><body>
 <nav id="nav"></nav>
-<main><header><input id="q" type="search" placeholder="搜尋設定名稱或說明…"><button id="native">開啟 VS Code 原生設定</button></header><div id="list"></div></main>
+<main><header><input id="q" type="search" placeholder="搜尋設定名稱或說明…"><label class="adv"><input type="checkbox" id="adv">顯示進階設定</label><button id="native">原生設定頁</button></header><div id="list"></div></main>
 <script nonce="${nonce}">
 (function(){
-var vs=acquireVsCodeApi(),secs=[],cur='__all',q='',last=null;
+var vs=acquireVsCodeApi(),secs=[],cur='__all',q='',last=null,adv=false;
 var nav=document.getElementById('nav'),list=document.getElementById('list'),qi=document.getElementById('q');
 function el(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!==undefined)e.textContent=x;return e}
 function send(key,val){vs.postMessage({type:'set',key:key,value:val})}
@@ -161,22 +172,26 @@ function ctl(it){
   c.id='c_'+it.key;wrap.appendChild(c);wrap.appendChild(rst(it));return wrap}
 function rst(it){var b=el('button',null,'還原預設');b.title='預設值：'+(typeof it.def==='object'?JSON.stringify(it.def):String(it.def));b.style.visibility=it.modified?'visible':'hidden';b.onclick=function(){vs.postMessage({type:'reset',key:it.key})};return b}
 function flash(m){var d=document.getElementById('i_'+m.key);if(d){var g=d.querySelector('.msg');g.className='msg '+(m.type==='error'?'err':'ok');g.textContent=m.type==='error'?m.message:'已儲存'}}
+function descEl(t){var d=el('div','desc'),i=t.search(/[。\\n]/),short=i>0&&i<t.length-1?t.slice(0,i+1):t;
+  if(short===t||t.length<90){d.textContent=t;return d}
+  d.textContent=short;var m=el('span','more','更多');m.onclick=function(){d.textContent=t};d.appendChild(m);return d}
 function render(){
   nav.textContent='';var all=el('a',cur==='__all'?'on':'','全部');all.onclick=function(){cur='__all';render()};nav.appendChild(all);
   secs.forEach(function(s){var a=el('a',cur===s.title?'on':'',s.title);a.onclick=function(){cur=s.title;render()};nav.appendChild(a)});
   list.textContent='';var n=0,term=q.toLowerCase();
   secs.forEach(function(s){
     if(cur!=='__all'&&cur!==s.title)return;
-    var items=s.items.filter(function(it){return !term||(it.key+' '+it.desc).toLowerCase().indexOf(term)>=0});
+    var items=s.items.filter(function(it){if(term)return (it.key+' '+it.label+' '+it.desc).toLowerCase().indexOf(term)>=0;return adv||it.basic||it.modified});
     if(!items.length)return;list.appendChild(el('h2',null,s.title));
     items.forEach(function(it){n++;
       var d=el('div','item'+(it.modified?' mod':''));d.id='i_'+it.key;
-      var h=el('div');h.appendChild(el('span','name',it.key));d.appendChild(h);
+      var h=el('div');h.appendChild(el('span','name',it.label));if(it.label!==it.key)h.appendChild(el('span','key',it.key));d.appendChild(h);
       if(it.deprecated)d.appendChild(el('div','dep',it.deprecated));
-      d.appendChild(el('div','desc',it.desc));d.appendChild(ctl(it));d.appendChild(el('div','msg'));list.appendChild(d)});
+      d.appendChild(descEl(it.desc));d.appendChild(ctl(it));d.appendChild(el('div','msg'));list.appendChild(d)});
   });
   if(!n)list.appendChild(el('div','empty','沒有符合的設定'));
 }
+document.getElementById('adv').onchange=function(){adv=this.checked;render()};
 qi.oninput=function(){q=qi.value;render()};
 document.getElementById('native').onclick=function(){vs.postMessage({type:'openNative'})};
 window.addEventListener('message',function(e){var m=e.data;
