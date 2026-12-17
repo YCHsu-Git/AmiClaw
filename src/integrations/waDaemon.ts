@@ -38,6 +38,8 @@ class WaDaemon {
   private _connecting = false;
   private _connectedAt = 0;
   private _phone = '';
+  private _ownLid = '';
+  private _greeted = false;
   private _wa440RetryCount = 0;
   /** 暫時性斷線（網路中斷 / 408 / 503…）的自動重連次數；成功連上後歸零 */
   private _reconnectAttempts = 0;
@@ -323,6 +325,7 @@ class WaDaemon {
             const meObj = (creds?.['creds'] as Record<string, unknown> | undefined)?.['me'] as Record<string, unknown> | undefined;
             const meId = String(meObj?.['id'] ?? '');
             this._phone = meId.replace(/:.*/, '').replace(/@.*/, '');
+            this._ownLid = String(meObj?.['lid'] ?? '').replace(/:.*/, '').replace(/@.*/, '');
           } catch { /* ignore */ }
           log('connected! phone=+' + this._phone);
           this._broadcast({ event: 'status', connected: true, connecting: false, phone: this._phone });
@@ -331,10 +334,14 @@ class WaDaemon {
           if (this._phone) {
             const selfJid = `${this._phone}@s.whatsapp.net`;
             if (!this._lastActiveSendJid) { this._lastActiveSendJid = selfJid; }
-            const greeting = '👋 AmiClaw 已上線，隨時可以傳訊息給我。';
-            this._daemonSentTexts.add(greeting);
-            setTimeout(() => { this._daemonSentTexts.delete(greeting); }, 30_000);
-            try { await this._sock.sendMessage(selfJid, { text: greeting }); } catch (e) { log('greeting send error: ' + String(e)); }
+            // 問候語只在 daemon 啟動後的第一次連線送出；自動重連不再重複打擾
+            if (!this._greeted) {
+              this._greeted = true;
+              const greeting = '👋 AmiClaw 已上線，隨時可以傳訊息給我。';
+              this._daemonSentTexts.add(greeting);
+              setTimeout(() => { this._daemonSentTexts.delete(greeting); }, 30_000);
+              try { await this._sock.sendMessage(selfJid, { text: greeting }); } catch (e) { log('greeting send error: ' + String(e)); }
+            }
           }
         }
         if (connection === 'close') {
@@ -380,6 +387,11 @@ class WaDaemon {
           // 暫時性斷線（408 逾時 / 503 服務不可用 / 428 / 網路中斷等）自動重連：先前除了 515 / 440 之外一律停擺，
           // 橋接器就此死掉，要手動再呼叫 whatsapp_connect 才會恢復。loggedOut / 405 / 500 屬於需要人工處理，不重連。
           const permanent = statusCode === DisconnectReason.loggedOut || statusCode === 405 || statusCode === 500;
+          if (!permanent && this._reconnectAttempts >= 6) {
+            this._broadcast({ event: 'gaveUp', reason: `自動重連 6 次仍失敗（code ${statusCode ?? 'unknown'}）` });
+          } else if (permanent) {
+            this._broadcast({ event: 'gaveUp', reason: closeMsg });
+          }
           if (!permanent && this._reconnectAttempts < 6) {
             const delayMs = Math.min(60_000, 2_000 * Math.pow(2, this._reconnectAttempts));
             this._reconnectAttempts++;
@@ -409,19 +421,26 @@ class WaDaemon {
           const msgTs = Number(msg['messageTimestamp'] ?? 0) * 1000;
           if (msgTs > 0 && this._connectedAt > 0 && msgTs < this._connectedAt - 3000) continue; // pre-connection history sync
           const remoteJid = String(k?.['remoteJid'] ?? '');
+          // selfChat：true=確定是「傳給自己」；false=確定不是；undefined=無法判斷（舊憑證沒有 LID）
+          let selfChat: boolean | undefined;
+          if (remoteJid) {
+            const rp = remoteJid.replace(/@.+/, '').replace(/:.*/, '');
+            if (remoteJid.endsWith('@lid')) { selfChat = this._ownLid ? rp === this._ownLid : undefined; }
+            else { selfChat = !!this._phone && rp === this._phone; }
+          }
           if (remoteJid) {
             const isLid = remoteJid.endsWith('@lid');
             const rawPhone = remoteJid.replace(/@.+/, '').replace(/:.*/, '');
             // notifyOwner 的收件人只能是「自己」：僅在 note-to-self（自己的號碼，或 fromMe 的 @lid 聊天）時更新，
             // 不可因陌生人 / 群組 / status@broadcast 來訊而把心跳、Agent 進度與任務內容寄給對方
-            const isSelfChat = (isLid && fromMe) || (!!this._phone && rawPhone === this._phone);
+            const isSelfChat = selfChat === true || (selfChat === undefined && isLid && fromMe);
             if (isSelfChat) {
               this._lastActiveSendJid = this._phone ? `${this._phone}@s.whatsapp.net` : remoteJid;
             }
           }
           this._broadcast({
             event: 'rawMessage',
-            msg: { key: msg['key'], message: msg['message'], pushName: msg['pushName'], messageTimestamp: msg['messageTimestamp'] },
+            msg: { key: msg['key'], message: msg['message'], pushName: msg['pushName'], messageTimestamp: msg['messageTimestamp'], selfChat },
           });
         }
       });

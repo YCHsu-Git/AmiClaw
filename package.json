@@ -835,8 +835,8 @@
           },
           "amiAiClaw.waAgentAutoApproveShell": {
             "type": "boolean",
-            "default": true,
-            "description": "WhatsApp 觸發的 Agent 是否自動核准 shell / 指令類工具（run_command、run_python、git_commit、http POST 等）。預設 true（人不在電腦前也能完成任務）。若擔心遠端指令或 prompt injection 取得 shell，請關閉：這類操作會改為在桌面彈出核准對話框。read / write 類不受影響；delete 本來就一律需要確認。",
+            "default": false,
+            "description": "WhatsApp 觸發的 Agent 是否自動核准 shell / 指令類工具（run_command、run_python、git_commit、http POST 等）。預設 false（安全）：這類操作會在桌面彈出核准對話框，需要人在電腦前。若要讓人不在電腦前也能完成 shell 類任務，可開啟，但需自行承擔遠端指令或 prompt injection 取得 shell 的風險。read / write 類不受影響；delete 本來就一律需要確認。",
             "order": 4
           },
           "amiAiClaw.waAgentModel": {

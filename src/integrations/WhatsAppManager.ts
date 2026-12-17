@@ -210,6 +210,10 @@ export class WhatsAppManager {
       case 'rawMessage':
         this.handleIncoming(msg.msg).catch(e => this._cb.log('WA handleIncoming error: ' + String(e)));
         break;
+      case 'gaveUp':
+        this._cb.log('[waDaemon] gave up: ' + msg.reason);
+        void vscode.window.showWarningMessage(`WhatsApp 橋接已中斷且不會再自動重連：${msg.reason}。請重新執行 whatsapp_connect。`);
+        break;
       case 'log':
         this._cb.log('[waDaemon] ' + msg.msg);
         break;
@@ -264,7 +268,11 @@ export class WhatsAppManager {
       const remotePhone = remoteJid.replace(/@.+/, '').replace(/:.*/, '');
       // @lid 是 WhatsApp LID 格式（隱私保護的混淆 ID），fromMe=true 時必然是自己的設備，直接放行
       const isLid = remoteJid.endsWith('@lid');
-      if (!isLid && (!myPhone || remotePhone !== myPhone)) { return; } // 發給別人的訊息：忽略
+      // daemon 能判斷時（selfChat 為 boolean）以它為準：@lid 聊天只有確認是自己的 LID 才放行，
+      // 避免把「傳給別人（@lid 聊天）」的一般訊息誤當成指令；舊 daemon / 無 LID 憑證才退回舊行為
+      const selfChat = msg['selfChat'];
+      if (typeof selfChat === 'boolean') { if (!selfChat) { return; } }
+      else if (!isLid && (!myPhone || remotePhone !== myPhone)) { return; } // 發給別人的訊息：忽略
       // Note to self：繼續往下處理
     }
     let msgContent = msg['message'] as Record<string, unknown> | undefined;

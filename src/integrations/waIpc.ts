@@ -41,6 +41,7 @@ export type WaPushEvent =
   | { event: 'status'; connected: boolean; connecting: boolean; phone: string }
   | { event: 'primary'; value: boolean }
   | { event: 'rawMessage'; msg: Record<string, unknown> }
+  | { event: 'gaveUp'; reason: string }
   | { event: 'log'; msg: string };
 
 export type WaWireMessage = WaResponse | WaPushEvent;

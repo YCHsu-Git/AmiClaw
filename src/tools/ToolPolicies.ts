@@ -259,7 +259,7 @@ export class ToolPolicies {
 
     // WhatsApp 遠端觸發的 Agent 預設自動核准（人不在電腦前）。shell / 指令類可用 waAgentAutoApproveShell 關閉：
     // 關閉後這類操作會回到桌面核准對話框（需要有人在電腦前），避免 prompt injection 直接取得遠端 shell
-    const waShellAllowed = pcfg.get<boolean>('waAgentAutoApproveShell', true);
+    const waShellAllowed = pcfg.get<boolean>('waAgentAutoApproveShell', false);
     const isShellLike = category === 'run' || category === 'shell';
     // 被風險掃描標為「疑似惡意」的操作，即使是 WhatsApp 遠端也不自動核准，一律回到桌面由人確認
     const flaggedDanger = description.includes('【警告：疑似惡意');
