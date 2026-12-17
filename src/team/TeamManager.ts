@@ -1072,20 +1072,22 @@ export class TeamManager {
 
       const execPrompt = `${prompt}\n\n【輸出規則－強制】請將本次產生的所有程式碼與檔案，全部寫入相對路徑 \`compare-results/${dirName}/\` 目錄下（呼叫 write_file 等工具時路徑請以此為前綴），不要修改或建立此目錄以外的任何檔案。禁止讀取或列出 compare-results 目錄下其他模型的資料夾，這是公平比較的規則。完成後請簡短說明你做了什麼。`;
       this._callbacks.setCompareGuard(dirName);
-      // 每個模型的預算：步數上限 + 牆鐘逾時。任一模型空轉 / 卡死都只會耗掉自己的預算，不會拖住整個佇列。
+      // 每個模型的選用預算（預設 0 = 不限制）：設定後，任一模型空轉 / 卡死只會耗掉自己的預算。
       const cmpCfg = vscode.workspace.getConfiguration('amiAiClaw');
-      const maxSteps = Math.max(5, cmpCfg.get<number>('compareMaxSteps', 60));
-      const timeoutMin = Math.max(1, cmpCfg.get<number>('compareTimeoutMin', 15));
-      this._callbacks.setNextRunMaxSteps?.(maxSteps);
+      const maxSteps = Math.max(0, cmpCfg.get<number>('compareMaxSteps', 0));
+      const timeoutMin = Math.max(0, cmpCfg.get<number>('compareTimeoutMin', 0));
+      if (maxSteps > 0) { this._callbacks.setNextRunMaxSteps?.(Math.max(5, maxSteps)); }
       let timedOut = false;
-      const budgetTimer = setTimeout(() => { timedOut = true; try { this._callbacks.cancelAgent?.(); } catch { /* ignore */ } }, timeoutMin * 60_000);
+      const budgetTimer = timeoutMin > 0
+        ? setTimeout(() => { timedOut = true; try { this._callbacks.cancelAgent?.(); } catch { /* ignore */ } }, timeoutMin * 60_000)
+        : undefined;
       try {
         await this._callbacks.executeAgent(execPrompt, model, false);
         if (timedOut) { origPost({ type: 'teamResponseChunk', id, chunk: `\n[逾時] 超過 ${timeoutMin} 分鐘上限，已中止並進入下一個模型。` }); }
       } catch (e) {
         origPost({ type: 'teamResponseChunk', id, chunk: `\n[${timedOut ? '逾時' : '錯誤'}] ${e instanceof Error ? e.message : String(e)}` });
       } finally {
-        clearTimeout(budgetTimer);
+        if (budgetTimer) { clearTimeout(budgetTimer); }
         this._callbacks.setNextRunMaxSteps?.(null);
         this._callbacks.setCompareGuard(null);
         this._callbacks.setDefaultTodoParent(null);

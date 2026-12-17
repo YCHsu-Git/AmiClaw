@@ -52,7 +52,7 @@ export class ToolRepeatDetector {
     this.recent.push(sig);
     if (this.recent.length > this.windowSize) { this.recent.shift(); }
     const count = this.recent.filter(s => s === sig).length;
-    if (count >= this.stopAt) { return { verdict: 'stop', count }; }
+    if (this.stopAt > 0 && count >= this.stopAt) { return { verdict: 'stop', count }; }
     if (count >= this.warnAt) { return { verdict: 'warn', count }; }
     return { verdict: 'ok', count };
   }

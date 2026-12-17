@@ -607,17 +607,24 @@
           },
           "amiAiClaw.compareMaxSteps": {
             "type": "number",
-            "default": 60,
-            "minimum": 5,
-            "description": "模型比較：每個模型最多執行的 Agent 步數。超過即中止並進入下一個模型。",
+            "default": 0,
+            "minimum": 0,
+            "description": "模型比較：每個模型最多執行的 Agent 步數；0 = 不限制（預設）。",
             "order": 7
           },
           "amiAiClaw.compareTimeoutMin": {
             "type": "number",
-            "default": 15,
-            "minimum": 1,
-            "description": "模型比較：每個模型的執行時間上限（分鐘）。逾時即中止並進入下一個模型。",
+            "default": 0,
+            "minimum": 0,
+            "description": "模型比較：每個模型的執行時間上限（分鐘）；0 = 不限制（預設）。",
             "order": 8
+          },
+          "amiAiClaw.agentRepeatStopAt": {
+            "type": "number",
+            "default": 0,
+            "minimum": 0,
+            "description": "同一工具與參數在近 12 次內重複達此次數時中止任務；0 = 只提醒模型、不中止（預設）。",
+            "order": 9
           }
         }
       },

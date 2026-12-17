@@ -1216,7 +1216,8 @@ export class AgentExecutor {
       let _emptyRetries = 0;             // 模型回覆完全空白的重試次數
       let _thinkOnlyRetries = 0;         // 只有思考沒有結論的督促次數
       let _truncContinues = 0;           // 截斷後自動續寫次數
-      const _repeat = new ToolRepeatDetector();
+      const _repeatStopAt = Math.max(0, Number(vscode.workspace.getConfiguration('amiAiClaw').get<number>('agentRepeatStopAt', 0)) || 0);
+      const _repeat = new ToolRepeatDetector(4, _repeatStopAt, 12);
       let _repeatStop = false;
       let _finishedNormally = false;
       let _lastStep = 0;
@@ -1400,7 +1401,7 @@ export class AgentExecutor {
               this._agentMessages.push({ role: 'tool', content: '錯誤：工具參數不是合法的 JSON 物件（可能被截斷），請重新呼叫並提供正確參數。', tool_call_id: toolCall.id ?? fn.name });
               continue;
             }
-            // 重複呼叫偵測：同一工具＋同樣參數在近 12 次內出現 8 次 → 判定陷入迴圈並停止；4 次起每次都提醒改變做法
+            // 重複呼叫偵測：同一工具＋同樣參數在近 12 次內出現 4 次起每次都提醒改變做法（預設只提醒；設定 agentRepeatStopAt > 0 才會中止）
             const _rep = _repeat.record(fn.name, args);
             if (_rep.verdict === 'stop') {
               this._agentMessages.push({ role: 'tool', content: `錯誤：你已重複呼叫 ${fn.name}（相同參數）${_rep.count} 次，任務已中止以避免無限迴圈。`, tool_call_id: toolCall.id ?? fn.name });
@@ -1408,7 +1409,12 @@ export class AgentExecutor {
               continue;
             }
             if (_rep.verdict === 'warn') {
-              pendingNudges.push(`你已用相同參數重複呼叫 ${fn.name} ${_rep.count} 次，結果不會改變。請改用不同的方法或參數；若確認無法完成，請直接說明原因並結束。`);
+              // 只提醒、不中止：次數越多語氣越強，並讓使用者在畫面上看到模型被提醒了
+              const strong = _rep.count >= 8;
+              pendingNudges.push(`你已用相同參數重複呼叫 ${fn.name} ${_rep.count} 次，結果不會改變。` + (strong
+                ? '你很可能陷入迴圈：請立刻停止這個動作，重新檢視目標與先前的工具結果，換一個完全不同的做法；若確實無法完成，請直接說明卡在哪裡並結束。'
+                : '請改用不同的方法或參數；若確認無法完成，請直接說明原因並結束。'));
+              this._callbacks.postToWebview({ type: 'agentStepProgress', text: `⚠️ 偵測到 ${fn.name} 重複呼叫 ${_rep.count} 次，已提醒模型換個做法` });
             }
             this._callbacks.postToWebview({
               type: 'agentStep',
