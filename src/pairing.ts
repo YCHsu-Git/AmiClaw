@@ -74,10 +74,36 @@ export class PairingServer {
     this.persist();
   }
 
-  start(host: string, port: number, tls?: TlsOptions): Promise<void> {
-    if (this.server) {
-      return Promise.resolve();
+  private listenPort?: number;
+
+  /** 實際監聽中的連接埠；尚未啟動時為 undefined。 */
+  get port(): number | undefined {
+    return this.listenPort;
+  }
+
+  /**
+   * 啟動伺服器並回傳實際使用的連接埠。
+   * 若指定連接埠被佔用（EADDRINUSE），會依序嘗試後面最多 maxTries-1 個連接埠。
+   */
+  async start(host: string, port: number, tls?: TlsOptions, maxTries = 10): Promise<number> {
+    if (this.server && this.listenPort !== undefined) {
+      return this.listenPort;
     }
+    let lastErr: unknown;
+    for (let i = 0; i < maxTries && port + i <= 65535; i++) {
+      try {
+        await this.listenOnce(host, port + i, tls);
+        this.listenPort = port + i;
+        return this.listenPort;
+      } catch (err) {
+        lastErr = err;
+        if ((err as NodeJS.ErrnoException).code !== 'EADDRINUSE') { throw err; }
+      }
+    }
+    throw lastErr;
+  }
+
+  private listenOnce(host: string, port: number, tls?: TlsOptions): Promise<void> {
     const handler = (req: http.IncomingMessage, res: http.ServerResponse) => this.handle(req, res);
     const server = tls ? https.createServer(tls, handler) : http.createServer(handler);
     server.on('connection', (socket) => {
@@ -85,19 +111,24 @@ export class PairingServer {
         socket.destroy();
       }
     });
-    this.server = server;
     return new Promise((resolve, reject) => {
-      server.once('error', (err) => {
-        this.server = undefined;
-        reject(err);
+      server.once('error', reject);
+      server.listen(port, host, () => {
+        server.off('error', reject);
+        this.server = server;
+        resolve();
       });
-      server.listen(port, host, () => resolve());
     });
   }
 
   stop(): void {
-    this.server?.close();
+    const server = this.server;
     this.server = undefined;
+    this.listenPort = undefined;
+    if (server) {
+      server.close();
+      server.closeAllConnections?.();   // 中斷 keep-alive 連線，確保連接埠立即釋放
+    }
   }
 
   private static hash(value: string): string {

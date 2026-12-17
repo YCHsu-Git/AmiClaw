@@ -423,14 +423,30 @@ export function activate(context: vscode.ExtensionContext) {
           certWarning = `自動憑證失敗，已改用 HTTP：${(err as Error).message}`;
         }
       }
-      const baseUrl = publicUrl
-        || (autoDomain ? `https://${autoDomain}:${port}` : `${tls ? 'https' : 'http'}://${host}:${port}`);
+      let actualPort = port;
       try {
         pairing.stop();   // 以最新設定重新啟動
-        await pairing.start(host, port, tls);
+        actualPort = await pairing.start(host, port, tls);
       } catch (err) {
-        vscode.window.showErrorMessage(`配對伺服器啟動失敗：${(err as Error).message}`);
+        const e = err as NodeJS.ErrnoException;
+        const reason = e.code === 'EADDRINUSE'
+          ? `連接埠 ${port}–${port + 9} 都被佔用（可能開了多個 VS Code 視窗）。請在設定修改 amiAiClaw.pairing.port。`
+          : e.code === 'EADDRNOTAVAIL'
+            ? `位址 ${host} 目前無法使用，請確認 Tailscale 已連線。`
+            : e.code === 'EACCES'
+              ? `沒有權限使用連接埠 ${port}，請在設定改用 1024 以上的連接埠。`
+              : e.message;
+        vscode.window.showErrorMessage(`配對伺服器啟動失敗（${e.code ?? 'ERROR'}）：${reason}`);
         return;
+      }
+      const baseUrl = publicUrl
+        || (autoDomain ? `https://${autoDomain}:${actualPort}` : `${tls ? 'https' : 'http'}://${host}:${actualPort}`);
+      if (actualPort !== port) {
+        vscode.window.showWarningMessage(
+          publicUrl
+            ? `連接埠 ${port} 被佔用，已改用 ${actualPort}，但 publicUrl 仍是舊連接埠，連結可能無法連線，請更新 publicUrl。`
+            : `連接埠 ${port} 被佔用，已自動改用 ${actualPort}。`
+        );
       }
       const link = pairing.createLink(baseUrl);
       await vscode.env.clipboard.writeText(link);
@@ -446,7 +462,7 @@ export function activate(context: vscode.ExtensionContext) {
         local
           ? '連結已複製，但位址為本機（127.0.0.1），手機無法連線。'
           : certMismatch
-            ? '連結已複製。已啟用 HTTPS，但未設定 publicUrl，以 IP 連線會與憑證網域不符；請將 publicUrl 設為 https://<機器>.<tailnet>.ts.net:' + port
+            ? '連結已複製。已啟用 HTTPS，但未設定 publicUrl，以 IP 連線會與憑證網域不符；請將 publicUrl 設為 https://<機器>.<tailnet>.ts.net:' + actualPort
             : '請用手機相機掃描 QR code；連結也已複製到剪貼簿（5 分鐘內有效，只能使用一次）。'
       );
     })
