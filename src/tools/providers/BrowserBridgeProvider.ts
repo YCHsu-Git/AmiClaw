@@ -9,6 +9,12 @@ import { getOllamaUrls } from '../../providers/ProviderUtils';
 
 const TOOLS = new Set(['real_browser']);
 const MAX_OUT = 9000;
+const SHOT_DIR_NAME = 'amiclaw-screenshots';
+
+/** 啟動時清掉上次異常中斷可能殘留的截圖暫存檔 */
+export function cleanupScreenshotTemp(): void {
+  try { fs.rmSync(path.join(os.tmpdir(), SHOT_DIR_NAME), { recursive: true, force: true }); } catch { /* ignore */ }
+}
 
 function clip(s: string, n = MAX_OUT): string { return s.length > n ? s.slice(0, n) + `\n…（已截斷，共 ${s.length} 字）` : s; }
 
@@ -84,26 +90,27 @@ export class BrowserBridgeProvider implements IToolProvider {
         if (!r.ok) { return `瀏覽器橋接失敗：${r.error ?? '未知錯誤'}`; }
         const d = r.data as { b64?: string; width?: number; height?: number; url?: string; title?: string; elements?: Elem[] };
         if (!d.b64) { return '瀏覽器沒有回傳圖片'; }
-        // 存檔：優先放在工作區 .amiclaw/screenshots，沒有工作區則放暫存目錄
-        const dir = ctx.wsRoot ? path.join(ctx.wsRoot, '.amiclaw', 'screenshots') : path.join(os.tmpdir(), 'amiclaw-screenshots');
-        fs.mkdirSync(dir, { recursive: true });
-        const file = path.join(dir, `shot-${new Date().toISOString().replace(/[:.]/g, '-')}.jpg`);
-        fs.writeFileSync(file, Buffer.from(d.b64, 'base64'));
-        const head = `截圖：${d.title ?? ''}｜${d.url ?? ''}｜${d.width}x${d.height}\n已存檔：${file}`;
         const cfg = vscode.workspace.getConfiguration('amiAiClaw');
         const visionModel = String(args.vision_model ?? cfg.get<string>('visionModel') ?? '').trim();
+        const head = `截圖：${d.title ?? ''}｜${d.url ?? ''}｜${d.width}x${d.height}`;
         if (!visionModel) {
-          return `${head}\n（未設定 amiAiClaw.visionModel，無法由視覺模型解讀這張圖；請改用 observe 取得文字與元素，或設定視覺模型。）`;
+          return `${head}\n（未設定 amiAiClaw.visionModel，無法由視覺模型解讀這張圖，且截圖不會保留；請改用 observe 取得文字與元素，或設定視覺模型。）`;
         }
+        // 截圖只在解讀期間暫存於系統暫存目錄，用完（無論成功或失敗）立即刪除，不留在工作區
+        const dir = path.join(os.tmpdir(), SHOT_DIR_NAME);
+        fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, `shot-${Date.now()}.jpg`);
+        fs.writeFileSync(file, Buffer.from(d.b64, 'base64'));
         const question = String(args.question ?? '').trim() || '請描述這個網頁畫面：頁面用途、主要內容、可操作的按鈕與欄位、目前的狀態或錯誤訊息。';
         const marksNote = args.marks === false ? '' : '圖上的紅框與編號對應元素清單的編號。';
         try {
-          const { url: ollamaUrl } = { url: getOllamaUrls(cfg)[0] };
-          const desc = await DevToolsProvider._visionChat(ollamaUrl, visionModel, `${question}\n${marksNote}請用繁體中文簡潔回答。`, [d.b64], 120_000);
+          const desc = await DevToolsProvider._visionChat(getOllamaUrls(cfg)[0], visionModel, `${question}\n${marksNote}請用繁體中文簡潔回答。`, [fs.readFileSync(file).toString('base64')], 120_000);
           const els = (d.elements ?? []).map(e => `[${e.n}] <${e.tag}> "${e.text ?? ''}" selector=${e.selector}`).join('\n');
-          return clip(`${head}\n\n【視覺模型 ${visionModel} 的解讀】\n${desc || '(無回應)'}${els ? `\n\n【標記元素（編號對應圖上紅框）】\n${els}` : ''}`);
+          return clip(`${head}（截圖已刪除）\n\n【視覺模型 ${visionModel} 的解讀】\n${desc || '(無回應)'}${els ? `\n\n【標記元素（編號對應圖上紅框）】\n${els}` : ''}`);
         } catch (e) {
           return `${head}\n視覺模型解讀失敗：${e instanceof Error ? e.message : String(e)}（請確認 Ollama 已啟動並已 pull ${visionModel}）`;
+        } finally {
+          try { fs.unlinkSync(file); } catch { /* 已不存在 */ }
         }
       }
       case 'close': {

@@ -1,4 +1,5 @@
 ﻿import { BrowserBridge, newBridgeToken, setBrowserBridge } from './browser-bridge';
+import { cleanupScreenshotTemp } from './tools/providers/BrowserBridgeProvider';
 import { sanitizeMessages, runPhoneChat } from './phone-chat';
 import { showSettingsPanel } from './settings-panel';
 import * as vscode from 'vscode';
@@ -93,6 +94,7 @@ export function activate(context: vscode.ExtensionContext) {
     try { await bridge.start(cfg.get<number>('browserBridge.port', 8766)); setBrowserBridge(bridge); }
     catch (e) { bridge = undefined; void vscode.window.showErrorMessage('瀏覽器橋接啟動失敗：' + (e instanceof Error ? e.message : String(e))); }
   };
+  cleanupScreenshotTemp();
   void syncBridge();
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration(ev => { if (ev.affectsConfiguration('amiAiClaw.browserBridge')) { void syncBridge(); } }),
