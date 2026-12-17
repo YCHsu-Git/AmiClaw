@@ -261,7 +261,9 @@ export class ToolPolicies {
     // 關閉後這類操作會回到桌面核准對話框（需要有人在電腦前），避免 prompt injection 直接取得遠端 shell
     const waShellAllowed = pcfg.get<boolean>('waAgentAutoApproveShell', true);
     const isShellLike = category === 'run' || category === 'shell';
-    if (this._cb.isWaAgentMode() && !forceConfirm && category !== 'delete' && (waShellAllowed || !isShellLike)) {
+    // 被風險掃描標為「疑似惡意」的操作，即使是 WhatsApp 遠端也不自動核准，一律回到桌面由人確認
+    const flaggedDanger = description.includes('【警告：疑似惡意');
+    if (this._cb.isWaAgentMode() && !forceConfirm && !flaggedDanger && category !== 'delete' && (waShellAllowed || !isShellLike)) {
       this._cb.log(`WA agent: auto-allow tool category=${category} tool=${toolName || '(none)'}`);
       return Promise.resolve(true);
     }
