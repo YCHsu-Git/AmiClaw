@@ -1,5 +1,11 @@
 import type { IToolProvider, ToolExecutionContext } from './IToolProvider';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import * as vscode from 'vscode';
 import { getBrowserBridge } from '../../browser-bridge';
+import { DevToolsProvider } from './DevToolsProvider';
+import { getOllamaUrls } from '../../providers/ProviderUtils';
 
 const TOOLS = new Set(['real_browser']);
 const MAX_OUT = 9000;
@@ -71,12 +77,41 @@ export class BrowserBridgeProvider implements IToolProvider {
         }
         return this._fmt(r, x => { const o = x as Record<string, unknown>; return `${o.ok === false ? '操作失敗' : '操作完成'}：${o.message ?? ''}\n目前：${o.title}｜${o.url}\n（需要確認結果請再呼叫 observe）`; });
       }
+      case 'screenshot': {
+        if (tabId === undefined) { return 'screenshot 需要 tab_id'; }
+        if (!await ctx.requestPermission('run', `擷取瀏覽器分頁 ${tabId} 的畫面（可能含您已登入的資料；會短暫切換到該分頁）`, 'real_browser')) { return '使用者已拒絕瀏覽器操作'; }
+        const r = await bridge.send('screenshot', { tabId, marks: args.marks, width: args.width }, 60_000);
+        if (!r.ok) { return `瀏覽器橋接失敗：${r.error ?? '未知錯誤'}`; }
+        const d = r.data as { b64?: string; width?: number; height?: number; url?: string; title?: string; elements?: Elem[] };
+        if (!d.b64) { return '瀏覽器沒有回傳圖片'; }
+        // 存檔：優先放在工作區 .amiclaw/screenshots，沒有工作區則放暫存目錄
+        const dir = ctx.wsRoot ? path.join(ctx.wsRoot, '.amiclaw', 'screenshots') : path.join(os.tmpdir(), 'amiclaw-screenshots');
+        fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, `shot-${new Date().toISOString().replace(/[:.]/g, '-')}.jpg`);
+        fs.writeFileSync(file, Buffer.from(d.b64, 'base64'));
+        const head = `截圖：${d.title ?? ''}｜${d.url ?? ''}｜${d.width}x${d.height}\n已存檔：${file}`;
+        const cfg = vscode.workspace.getConfiguration('amiAiClaw');
+        const visionModel = String(args.vision_model ?? cfg.get<string>('visionModel') ?? '').trim();
+        if (!visionModel) {
+          return `${head}\n（未設定 amiAiClaw.visionModel，無法由視覺模型解讀這張圖；請改用 observe 取得文字與元素，或設定視覺模型。）`;
+        }
+        const question = String(args.question ?? '').trim() || '請描述這個網頁畫面：頁面用途、主要內容、可操作的按鈕與欄位、目前的狀態或錯誤訊息。';
+        const marksNote = args.marks === false ? '' : '圖上的紅框與編號對應元素清單的編號。';
+        try {
+          const { url: ollamaUrl } = { url: getOllamaUrls(cfg)[0] };
+          const desc = await DevToolsProvider._visionChat(ollamaUrl, visionModel, `${question}\n${marksNote}請用繁體中文簡潔回答。`, [d.b64], 120_000);
+          const els = (d.elements ?? []).map(e => `[${e.n}] <${e.tag}> "${e.text ?? ''}" selector=${e.selector}`).join('\n');
+          return clip(`${head}\n\n【視覺模型 ${visionModel} 的解讀】\n${desc || '(無回應)'}${els ? `\n\n【標記元素（編號對應圖上紅框）】\n${els}` : ''}`);
+        } catch (e) {
+          return `${head}\n視覺模型解讀失敗：${e instanceof Error ? e.message : String(e)}（請確認 Ollama 已啟動並已 pull ${visionModel}）`;
+        }
+      }
       case 'close': {
         if (tabId === undefined) { return 'close 需要 tab_id'; }
         return this._fmt(await bridge.send('close', { tabId }), () => `已關閉分頁 ${tabId}`);
       }
       default:
-        return `未知 action「${action}」。可用：status、tabs、open、observe、act、close`;
+        return `未知 action「${action}」。可用：status、tabs、open、observe、screenshot、act、close`;
     }
   }
 

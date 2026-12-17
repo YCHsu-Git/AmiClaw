@@ -353,7 +353,7 @@ export class DevToolsProvider implements IToolProvider {
     return (name||'').replace(/[\\/:*?"<>|\r\n\t]/g,'').replace(/\s+/g,' ').trim().slice(0,40) || fallback;
   }
 
-  private static _visionChat(baseUrl: string, model: string, prompt: string, imagesB64: string[], timeoutMs: number): Promise<string> {
+  static _visionChat(baseUrl: string, model: string, prompt: string, imagesB64: string[], timeoutMs: number): Promise<string> {
     return new Promise((resolve, reject) => {
       let url: URL; try { url = new URL('/api/chat', baseUrl); } catch { reject(new Error(`Ollama URL 無效: ${baseUrl}`)); return; }
       const proto = url.protocol==='https:' ? https : http;
