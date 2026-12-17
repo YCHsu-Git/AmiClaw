@@ -1,4 +1,5 @@
 ﻿import { BrowserBridge, newBridgeToken, setBrowserBridge } from './browser-bridge';
+import { ButlerService } from './butler/ButlerService';
 import { FileCheckpointStore, setFileCheckpoints, getFileCheckpoints } from './tools/FileCheckpoints';
 import * as nodePath from 'path';
 import * as nodeCrypto from 'crypto';
@@ -104,6 +105,9 @@ export function activate(context: vscode.ExtensionContext) {
     setFileCheckpoints(new FileCheckpointStore(nodePath.join(context.globalStorageUri.fsPath, 'checkpoints', h)));
   } catch { /* 無法建立還原點儲存區時停用此功能 */ }
   void syncBridge();
+  const butlerSvc = new ButlerService(context);
+  butlerSvc.sync();
+  context.subscriptions.push(butlerSvc, vscode.workspace.onDidChangeConfiguration(ev => { if (ev.affectsConfiguration('amiAiClaw.butler')) { butlerSvc.sync(); } }));
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration(ev => { if (ev.affectsConfiguration('amiAiClaw.browserBridge')) { void syncBridge(); } }),
     { dispose: () => { bridge?.stop(); setBrowserBridge(undefined); } },
@@ -422,6 +426,8 @@ export function activate(context: vscode.ExtensionContext) {
   // 產生一次性手機配對連結（已複製到剪貼簿）
   context.subscriptions.push(
     vscode.commands.registerCommand('amiAiClaw.openSettingsPanel', () => showSettingsPanel(context)),
+    vscode.commands.registerCommand('amiAiClaw.butlerPanel', () => butlerSvc.openPanel()),
+    vscode.commands.registerCommand('amiAiClaw.butlerEditProfile', () => butlerSvc.editProfile()),
     vscode.commands.registerCommand('amiAiClaw.restoreFileChanges', async () => {
       const store = getFileCheckpoints();
       if (!store) { vscode.window.showWarningMessage('尚無可用的還原點。'); return; }

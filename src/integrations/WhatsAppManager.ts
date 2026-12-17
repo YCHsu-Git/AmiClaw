@@ -13,6 +13,7 @@
 // Any window can still call whatsapp_send etc. regardless of primary status.
 
 import * as vscode from 'vscode';
+import { setButlerPhoneHooks } from '../butler/hooks';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as net from 'net';
@@ -77,6 +78,7 @@ export class WhatsAppManager {
     private readonly _cb: WhatsAppManagerCallbacks
   ) {
     this._storageDir = this._context.globalStorageUri.fsPath;
+    setButlerPhoneHooks(t => this.notifyOwner(t), () => this._daemonConnected);
   }
 
   // ── Accessors ───────────────────────────────────────────────────────────────
