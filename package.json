@@ -750,6 +750,18 @@
             "default": "",
             "description": "（選填）HTTPS 私鑰檔路徑。",
             "order": 6
+          },
+          "amiAiClaw.pairing.chatEnabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "允許已配對的手機使用聊天功能（純文字對話，不提供檔案或指令工具）。",
+            "order": 7
+          },
+          "amiAiClaw.pairing.chatModel": {
+            "type": "string",
+            "default": "",
+            "description": "手機聊天使用的 Ollama 模型。留空則使用預設模型。",
+            "order": 8
           }
         }
       },

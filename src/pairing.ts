@@ -47,12 +47,15 @@ export class PairingServer {
   private readonly pending = new Map<string, number>(); // 配對碼雜湊 → 到期時間戳
   private readonly tokens: Set<string>;                 // token 雜湊
   private readonly fails = new Map<string, { count: number; reset: number }>();
+  private readonly chatBusy = new Set<string>();       // 每個 token 同時只允許一個聊天請求
 
   constructor(
     private readonly ttlMs: number = 5 * 60_000,
     private readonly store?: TokenStore,
     /** 回傳 false 的來源位址會在連線層直接被切斷。 */
-    private readonly allowedAddress?: (addr: string | undefined) => boolean
+    private readonly allowedAddress?: (addr: string | undefined) => boolean,
+    /** 手機聊天處理函式；未提供則 /api/chat 回 404。 */
+    private readonly chatHandler?: (body: unknown, emit: (line: object) => void, signal: AbortSignal) => Promise<void>
   ) {
     this.tokens = new Set(store?.load() ?? []);
   }
@@ -272,6 +275,36 @@ export class PairingServer {
       } else {
         json(401, { error: 'unauthorized' });
       }
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/chat') {
+      const token = this.bearer(req);
+      if (!this.chatHandler) { json(404, { error: 'chat disabled' }); req.resume(); return; }
+      if (!this.isAuthorized(token)) { this.recordFail(ip); json(401, { error: 'unauthorized' }); req.resume(); return; }
+      const tkey = PairingServer.hash(token as string);
+      if (this.chatBusy.has(tkey)) { json(429, { error: 'busy' }); req.resume(); return; }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      let tooLarge = false;
+      req.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > 262144) { tooLarge = true; json(413, { error: 'payload too large' }); req.destroy(); return; }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        if (tooLarge) { return; }
+        let body: unknown;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { json(400, { error: 'bad json' }); return; }
+        this.chatBusy.add(tkey);
+        const ac = new AbortController();
+        res.on('close', () => { ac.abort(); });
+        res.writeHead(200, { ...secure, 'Content-Type': 'application/x-ndjson; charset=utf-8', 'X-Accel-Buffering': 'no' });
+        const emit = (line: object) => { if (!res.writableEnded && !res.destroyed) { res.write(JSON.stringify(line) + '\n'); } };
+        this.chatHandler!(body, emit, ac.signal)
+          .catch(e => emit({ t: 'error', message: e instanceof Error ? e.message : String(e) }))
+          .finally(() => { this.chatBusy.delete(tkey); if (!res.writableEnded) { res.end(); } });
+      });
       return;
     }
 

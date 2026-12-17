@@ -1,4 +1,5 @@
-﻿import { showSettingsPanel } from './settings-panel';
+﻿import { sanitizeMessages, runPhoneChat } from './phone-chat';
+import { showSettingsPanel } from './settings-panel';
 import * as vscode from 'vscode';
 import { exec as nodeExec } from 'child_process';
 import { promisify } from 'util';
@@ -69,8 +70,15 @@ export function activate(context: vscode.ExtensionContext) {
     save: (hashes) => { void context.globalState.update('amiAiClaw.pairedTokens', hashes); }
   }, (addr) =>
     !vscode.workspace.getConfiguration('amiAiClaw').get<boolean>('pairing.tailscaleOnly', true)
-    || isTailscaleAddress(addr)
-  );
+    || isTailscaleAddress(addr),
+  async (body, emit, signal) => {
+    if (!vscode.workspace.getConfiguration('amiAiClaw').get<boolean>('pairing.chatEnabled', true)) {
+      emit({ t: 'error', message: '電腦端已停用手機聊天。' }); return;
+    }
+    const messages = sanitizeMessages((body as { messages?: unknown } | null)?.messages);
+    if (!messages) { emit({ t: 'error', message: '訊息格式錯誤。' }); return; }
+    await runPhoneChat(messages, ev => emit(ev), signal);
+  });
   // ── Initialize AutoPilot State (Critical fix: was missing) ──────────────
   const autoPilotCfg = vscode.workspace.getConfiguration('amiAiClaw');
   const apEnabled = autoPilotCfg.get<boolean>('autoPilotEnabled', false);
