@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { getFileCheckpoints } from '../tools/FileCheckpoints';
 import { DEFAULT_COMPACTABLE_TOOLS } from '../context/MicroCompactor';
 import { estimateTokensRough, messageTokenText } from '../context/TokenBudgetManager';
 import { formatCompactSummary } from '../context/HistoryCompactor';
@@ -399,6 +400,7 @@ export class AgentExecutor {
       return;
     }
     this._agentRunning = true;
+    try { getFileCheckpoints()?.beginRun(userPrompt); } catch { /* 還原點失敗不影響任務 */ }
     this._agentCancel = false;
     this._agentProgress = 0;
     this._callbacks.setWaAgentMode(waTriggered);
@@ -983,6 +985,7 @@ export class AgentExecutor {
     }
 
     this._agentRunning = true;
+    try { getFileCheckpoints()?.beginRun(userPrompt); } catch { /* 還原點失敗不影響任務 */ }
     this._runSessionId = this._callbacks.getActiveSessionId(); // 鎖定本次執行所屬 session：執行中切換分頁不可影響寫入目標
     this._runChatHistory = this._callbacks.getChatHistory();
     if (!this._agentMessagesBySession[this._runSessionId]) { this._agentMessagesBySession[this._runSessionId] = []; }

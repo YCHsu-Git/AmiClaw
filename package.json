@@ -153,6 +153,10 @@
         "title": "AmiClaw: Exec shell file-count (ls/dir)"
       },
       {
+        "command": "amiAiClaw.restoreFileChanges",
+        "title": "AmiClaw: 還原 Agent 修改的檔案"
+      },
+      {
         "command": "amiAiClaw.openSettingsPanel",
         "title": "AmiClaw: 開啟設定面板"
       },

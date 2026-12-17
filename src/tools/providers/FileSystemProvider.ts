@@ -6,6 +6,7 @@ import * as path from 'path';
 import type { IToolProvider, ToolExecutionContext } from './IToolProvider';
 import type { ToolPermissionDiff } from '../ToolPolicies';
 import memoryPaths from '../../memdir/paths';
+import { trackBeforeWrite } from '../FileCheckpoints';
 
 // ── computeUnifiedDiff (moved from ToolExecutor top-level) ────────────────────
 function computeUnifiedDiff(aLines: string[], bLines: string[], fileA: string, fileB: string, contextLines: number): string {
@@ -314,7 +315,7 @@ export class FileSystemProvider implements IToolProvider {
     let before = ''; try { before = Buffer.from(await vscode.workspace.fs.readFile(vscode.Uri.file(fpath))).toString('utf8'); } catch { /* new file */ }
     const diff: ToolPermissionDiff = { filePath: fpath, before, after: content, mode: 'write' };
     if (!await ctx.requestPermission('write', `寫入檔案: ${path.basename(fpath)}（${content.length} 字元）`, 'write_file', diff)) return '使用者已拒絕寫入操作';
-    await vscode.workspace.fs.writeFile(vscode.Uri.file(fpath), Buffer.from(content, 'utf8'));
+    trackBeforeWrite(fpath); await vscode.workspace.fs.writeFile(vscode.Uri.file(fpath), Buffer.from(content, 'utf8'));
     ctx.cache.delete(`rf:${fpath}`);
     const wfStats = computeDiffStatsAndPatch(before, content, fpath);
     ctx.callbacks.postToWebview({ type: 'fileModified', filePath: fpath, op: 'write', ts: Date.now(), ...wfStats });
@@ -331,7 +332,7 @@ export class FileSystemProvider implements IToolProvider {
     const after = original.replace(oldStr, () => newStr);
     const diff: ToolPermissionDiff = { filePath: fpath, before: original, after, mode: 'replace', oldStr, newStr };
     if (!await ctx.requestPermission('write', `編輯檔案: ${path.basename(fpath)}`, 'replace_in_file', diff)) return '使用者已拒絕編輯操作';
-    await vscode.workspace.fs.writeFile(vscode.Uri.file(fpath), Buffer.from(after, 'utf8'));
+    trackBeforeWrite(fpath); await vscode.workspace.fs.writeFile(vscode.Uri.file(fpath), Buffer.from(after, 'utf8'));
     ctx.cache.delete(`rf:${fpath}`);
     const rifStats = computeDiffStatsAndPatch(original, after, fpath);
     ctx.callbacks.postToWebview({ type: 'fileModified', filePath: fpath, op: 'replace', ts: Date.now(), ...rifStats });
@@ -353,7 +354,7 @@ export class FileSystemProvider implements IToolProvider {
     const newContent = lines.join(lineEnding);
     const diff: ToolPermissionDiff = { filePath: fpath, before: original, after: newContent, mode: 'replace', oldStr: '', newStr: content };
     if (!await ctx.requestPermission('write', `插入檔案: ${path.basename(fpath)} 第 ${lineNum} 行後（${insertLines.length} 行）`, 'insert_in_file', diff)) return '使用者已拒絕插入操作';
-    await vscode.workspace.fs.writeFile(vscode.Uri.file(fpath), Buffer.from(newContent, 'utf8'));
+    trackBeforeWrite(fpath); await vscode.workspace.fs.writeFile(vscode.Uri.file(fpath), Buffer.from(newContent, 'utf8'));
     ctx.cache.delete(`rf:${fpath}`);
     const ifStats = computeDiffStatsAndPatch(original, newContent, fpath);
     ctx.callbacks.postToWebview({ type: 'fileModified', filePath: fpath, op: 'insert', ts: Date.now(), ...ifStats });
@@ -370,7 +371,7 @@ export class FileSystemProvider implements IToolProvider {
     if (!original.includes(oldStr)) return `找不到字串: "${oldStr.slice(0,60)}" 於 ${fpath}`;
     const count = original.split(oldStr).length - 1;
     const raUpdated = original.split(oldStr).join(newStr);
-    await vscode.workspace.fs.writeFile(vscode.Uri.file(fpath), Buffer.from(raUpdated, 'utf8'));
+    trackBeforeWrite(fpath); await vscode.workspace.fs.writeFile(vscode.Uri.file(fpath), Buffer.from(raUpdated, 'utf8'));
     ctx.cache.delete(`rf:${fpath}`);
     const raStats = computeDiffStatsAndPatch(original, raUpdated, fpath);
     ctx.callbacks.postToWebview({ type: 'fileModified', filePath: fpath, op: 'replace', ts: Date.now(), ...raStats });
@@ -392,7 +393,7 @@ export class FileSystemProvider implements IToolProvider {
         const original = Buffer.from(await vscode.workspace.fs.readFile(uri)).toString('utf8');
         const updated = original.replace(brRe, brReplace);
         if (updated !== original) {
-          await vscode.workspace.fs.writeFile(uri, Buffer.from(updated, 'utf8'));
+          trackBeforeWrite(uri.fsPath); await vscode.workspace.fs.writeFile(uri, Buffer.from(updated, 'utf8'));
           ctx.cache.delete(`rf:${uri.fsPath}`);
           const brStats = computeDiffStatsAndPatch(original, updated, uri.fsPath);
           ctx.callbacks.postToWebview({ type: 'fileModified', filePath: uri.fsPath, op: 'replace', ts: Date.now(), ...brStats });
@@ -451,7 +452,7 @@ export class FileSystemProvider implements IToolProvider {
     if (text.includes(unc) && checked) updated = text.replace(unc, chk);
     else if (!text.includes(target)) updated = text.trimEnd() + `\n${target}\n`;
     else return `無需更改 ${fpath}`;
-    await vscode.workspace.fs.writeFile(vscode.Uri.file(fpath), Buffer.from(updated, 'utf8'));
+    trackBeforeWrite(fpath); await vscode.workspace.fs.writeFile(vscode.Uri.file(fpath), Buffer.from(updated, 'utf8'));
     ctx.cache.delete(`rf:${fpath}`);
     const twStats = computeDiffStatsAndPatch(text, updated, fpath);
     ctx.callbacks.postToWebview({ type: 'fileModified', filePath: fpath, op: 'write', ts: Date.now(), ...twStats });
@@ -487,7 +488,7 @@ export class FileSystemProvider implements IToolProvider {
       if (!text.includes(`## ${title}`)) updated = text.trimEnd() + entry;
       else { const re = new RegExp(`(## ${title.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')})[\\s\\S]*?(?=\n## |$)`); updated = text.replace(re, `$1\n> ${ts}\n\n${content}\n`); }
     }
-    await vscode.workspace.fs.writeFile(vscode.Uri.file(fpath), Buffer.from(updated, 'utf8'));
+    trackBeforeWrite(fpath); await vscode.workspace.fs.writeFile(vscode.Uri.file(fpath), Buffer.from(updated, 'utf8'));
     ctx.cache.delete(`rf:${fpath}`);
     const mwStats = computeDiffStatsAndPatch(text, updated, fpath);
     ctx.callbacks.postToWebview({ type: 'fileModified', filePath: fpath, op: 'write', ts: Date.now(), ...mwStats });
@@ -500,7 +501,7 @@ export class FileSystemProvider implements IToolProvider {
     const dst = ctx.resolvePath(args.dest as string || args.new_path as string || '');
     if (!src || !dst) return '請提供 src 與 dest 參數';
     if (!await ctx.requestPermission('write', `重新命名: ${src} → ${dst}`, 'rename_file', undefined, { paths: [src, dst] })) return '使用者已拒絕操作';
-    try { await vscode.workspace.fs.rename(vscode.Uri.file(src), vscode.Uri.file(dst), { overwrite: !!(args.overwrite as boolean) }); ctx.cache.delete(`rf:${src}`); ctx.cache.delete(`rf:${dst}`); ctx.callbacks.postToWebview({ type: 'fileModified', filePath: dst, op: 'rename', ts: Date.now() }); return `已重新命名: ${src} → ${dst}`; } catch(e) { return `rename_file 錯誤: ${e}`; }
+    try { trackBeforeWrite(src); trackBeforeWrite(dst); await vscode.workspace.fs.rename(vscode.Uri.file(src), vscode.Uri.file(dst), { overwrite: !!(args.overwrite as boolean) }); ctx.cache.delete(`rf:${src}`); ctx.cache.delete(`rf:${dst}`); ctx.callbacks.postToWebview({ type: 'fileModified', filePath: dst, op: 'rename', ts: Date.now() }); return `已重新命名: ${src} → ${dst}`; } catch(e) { return `rename_file 錯誤: ${e}`; }
   }
 
   // ── copy_file ─────────────────────────────────────────────────────────────────
@@ -509,7 +510,7 @@ export class FileSystemProvider implements IToolProvider {
     const dst = ctx.resolvePath(args.dest as string || args.new_path as string || '');
     if (!src || !dst) return '請提供 src 與 dest 參數';
     if (!await ctx.requestPermission('write', `複製: ${src} → ${dst}`, 'copy_file', undefined, { paths: [src, dst] })) return '使用者已拒絕操作';
-    try { await vscode.workspace.fs.copy(vscode.Uri.file(src), vscode.Uri.file(dst), { overwrite: !!(args.overwrite as boolean) }); ctx.cache.delete(`rf:${dst}`); ctx.callbacks.postToWebview({ type: 'fileModified', filePath: dst, op: 'write', ts: Date.now() }); return `已複製: ${src} → ${dst}`; } catch(e) { return `copy_file 錯誤: ${e}`; }
+    try { trackBeforeWrite(dst); await vscode.workspace.fs.copy(vscode.Uri.file(src), vscode.Uri.file(dst), { overwrite: !!(args.overwrite as boolean) }); ctx.cache.delete(`rf:${dst}`); ctx.callbacks.postToWebview({ type: 'fileModified', filePath: dst, op: 'write', ts: Date.now() }); return `已複製: ${src} → ${dst}`; } catch(e) { return `copy_file 錯誤: ${e}`; }
   }
 
   // ── diff_files ─────────────────────────────────────────────────────────────────
@@ -571,7 +572,7 @@ export class FileSystemProvider implements IToolProvider {
     if (!rawPath) return '請提供 path 參數';
     const fpath = ctx.resolvePath(rawPath);
     if (!await ctx.requestPermission('delete', `刪除: ${fpath}${(args.recursive as boolean) ? '（遞迴）' : ''}`, 'delete_file', undefined, { paths: [fpath] })) return '使用者已拒絕刪除操作';
-    await vscode.workspace.fs.delete(vscode.Uri.file(fpath), { recursive: (args.recursive as boolean) ?? false });
+    trackBeforeWrite(fpath); await vscode.workspace.fs.delete(vscode.Uri.file(fpath), { recursive: (args.recursive as boolean) ?? false });
     ctx.cache.delete(`rf:${fpath}`); ctx.cache.delete(`ld:${path.dirname(fpath)}`);
     return `已刪除 ${fpath}`;
   }

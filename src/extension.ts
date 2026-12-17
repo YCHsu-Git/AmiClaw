@@ -1,4 +1,7 @@
 ﻿import { BrowserBridge, newBridgeToken, setBrowserBridge } from './browser-bridge';
+import { FileCheckpointStore, setFileCheckpoints, getFileCheckpoints } from './tools/FileCheckpoints';
+import * as nodePath from 'path';
+import * as nodeCrypto from 'crypto';
 import { cleanupScreenshotTemp } from './tools/providers/BrowserBridgeProvider';
 import { sanitizeMessages, runPhoneChat } from './phone-chat';
 import { showSettingsPanel } from './settings-panel';
@@ -95,6 +98,11 @@ export function activate(context: vscode.ExtensionContext) {
     catch (e) { bridge = undefined; void vscode.window.showErrorMessage('瀏覽器橋接啟動失敗：' + (e instanceof Error ? e.message : String(e))); }
   };
   cleanupScreenshotTemp();
+  try {
+    const wsKey = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? 'no-workspace';
+    const h = nodeCrypto.createHash('sha1').update(wsKey).digest('hex').slice(0, 12);
+    setFileCheckpoints(new FileCheckpointStore(nodePath.join(context.globalStorageUri.fsPath, 'checkpoints', h)));
+  } catch { /* 無法建立還原點儲存區時停用此功能 */ }
   void syncBridge();
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration(ev => { if (ev.affectsConfiguration('amiAiClaw.browserBridge')) { void syncBridge(); } }),
@@ -414,6 +422,29 @@ export function activate(context: vscode.ExtensionContext) {
   // 產生一次性手機配對連結（已複製到剪貼簿）
   context.subscriptions.push(
     vscode.commands.registerCommand('amiAiClaw.openSettingsPanel', () => showSettingsPanel(context)),
+    vscode.commands.registerCommand('amiAiClaw.restoreFileChanges', async () => {
+      const store = getFileCheckpoints();
+      if (!store) { vscode.window.showWarningMessage('尚無可用的還原點。'); return; }
+      const runs = store.listRuns().filter(r => r.entries.length > 0);
+      if (!runs.length) { vscode.window.showInformationMessage('目前沒有可還原的檔案修改。'); return; }
+      const pickRun = await vscode.window.showQuickPick(runs.map(r => ({
+        label: r.label, description: `${r.entries.length} 個檔案`, detail: new Date(r.ts).toLocaleString(), id: r.id,
+      })), { title: '選擇要還原的任務', placeHolder: '還原前會先自動備份現況，還原本身也能再還原' });
+      if (!pickRun) { return; }
+      const run = runs.find(r => r.id === (pickRun as { id: string }).id)!;
+      const items = run.entries.map(e => ({
+        label: nodePath.basename(e.path), description: e.existed ? (e.skipped ? '無備份：' + e.skipped : '還原為修改前內容') : '新建的檔案：還原時刪除',
+        detail: e.path, picked: !e.skipped, entry: e,
+      }));
+      const chosen = await vscode.window.showQuickPick(items, { canPickMany: true, title: '選擇要還原的檔案' });
+      if (!chosen || !chosen.length) { return; }
+      const ok = await vscode.window.showWarningMessage(`將還原 ${chosen.length} 個檔案，目前內容會先備份。是否繼續？`, { modal: true }, '還原');
+      if (ok !== '還原') { return; }
+      const res = store.restore(run.id, chosen.map(c => c.entry.path));
+      const msg = `已還原 ${res.restored.length} 個檔案` + (res.failed.length ? `，${res.failed.length} 個失敗` : '') + (res.undoRunId ? '。可再次執行此指令選「還原前的自動備份」反悔。' : '。');
+      if (res.failed.length) { vscode.window.showWarningMessage(msg + ' ' + res.failed.map(f => nodePath.basename(f.path) + '：' + f.reason).join('；')); }
+      else { vscode.window.showInformationMessage(msg); }
+    }),
     vscode.commands.registerCommand('amiAiClaw.showBrowserBridgeInfo', async () => {
       const cfg = vscode.workspace.getConfiguration('amiAiClaw');
       if (!cfg.get<boolean>('browserBridge.enabled', false)) {
