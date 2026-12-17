@@ -351,6 +351,16 @@ export class AgentExecutor {
     return typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
   }
 
+  /** 將歷史中自稱 Ask / 唯讀模式的 assistant 訊息改為中性占位，避免模型模仿錯誤的模式自我認知 */
+  private _scrubModeConfusion(): void {
+    const re = /ask\s*(mode|模式)|唯讀模式|read-?only\s*mode|切換(到|至)\s*agent\s*模式/i;
+    for (const m of this._agentMessages) {
+      if (m.role === 'assistant' && typeof m.content === 'string' && m.content.length < 4000 && re.test(m.content)) {
+        m.content = '（先前回覆已省略）';
+      }
+    }
+  }
+
   /** 可被 Stop 立即喚醒的 sleep（先前的 100 秒固定等待期間按 Stop 完全沒反應） */
   private _sleepCancelable(ms: number): Promise<void> {
     return new Promise<void>(resolve => {
@@ -1145,6 +1155,8 @@ export class AgentExecutor {
         const m = this._agentMessages[i];
         if (typeof m.content === 'string' && m.content.startsWith(MODE_REMINDER_PREFIX)) { this._agentMessages.splice(i, 1); }
       }
+      // 清除歷史中「自稱 Ask / 唯讀模式」的舊 assistant 回覆：模型會模仿自己先前的話，一次誤判就會一路延續
+      this._scrubModeConfusion();
       // 每回合重新計算權限模式（使用者可能中途切換 auto-approve / AutoPilot；原本的 system prompt 只在第一回合建立，之後就過期了）。
       // 提醒改用 user 角色：部分 chat template（vLLM + Mistral / Gemma）不接受「非開頭的 system 訊息」。
       const reminderPermission: PermissionMode = cfg.get<boolean>('agentAutoApproveWrite', false) ? 'yolo' : isAutoPilotActive() ? 'autopilot' : 'manual';
@@ -1545,7 +1557,7 @@ export class AgentExecutor {
         }
 
         // ── 拒絕/謙遜偵測：模型說「無法執行」但應直接呼叫工具時，自動注入強制指令重試 ──
-        if (isRefusalResponse(text) && step < 3) {
+        if (isRefusalResponse(text) && (step < 3 || /ask\s*(mode|模式)|唯讀模式|read-?only\s*mode|切換(到|至)\s*agent/i.test(text))) {
           this._callbacks.log(`AgentExecutor: 偵測到拒絕回覆（step=${step}），注入強制工具指令`);
           // 注意：此處 assistant 訊息尚未 push（見下方 tokenEstimate 之後），不可 pop()，
           // 否則會刪掉使用者任務或上一筆 tool result。
