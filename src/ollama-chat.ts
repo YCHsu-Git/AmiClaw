@@ -1141,7 +1141,7 @@ export class OllamaChatPanel {
             break;
           }
           case 'openSettings':
-            vscode.commands.executeCommand('workbench.action.openSettings', 'amiAiClaw.systemPrompt');
+            vscode.commands.executeCommand('amiAiClaw.openSettingsPanel');
             break;
           case 'editMessage': {
             // 訊息編輯：截斷歷史到第 userIdx 個 user 訊息之前，再重新送出

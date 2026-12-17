@@ -1,4 +1,5 @@
-﻿import * as vscode from 'vscode';
+﻿import { showSettingsPanel } from './settings-panel';
+import * as vscode from 'vscode';
 import { exec as nodeExec } from 'child_process';
 import { promisify } from 'util';
 import * as path from 'path';
@@ -383,6 +384,7 @@ export function activate(context: vscode.ExtensionContext) {
 
   // 產生一次性手機配對連結（已複製到剪貼簿）
   context.subscriptions.push(
+    vscode.commands.registerCommand('amiAiClaw.openSettingsPanel', () => showSettingsPanel(context)),
     vscode.commands.registerCommand('amiAiClaw.createPairingLink', async () => {
       const cfg = vscode.workspace.getConfiguration('amiAiClaw');
       const port = cfg.get<number>('pairing.port', 8765);
