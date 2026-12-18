@@ -1,4 +1,7 @@
 ﻿import { BrowserBridge, newBridgeToken, setBrowserBridge } from './browser-bridge';
+import { getRemoteConsole } from './remote-console';
+import { getBrowserBridge } from './browser-bridge';
+import * as osMod from 'os';
 import { ButlerService } from './butler/ButlerService';
 import { FileCheckpointStore, setFileCheckpoints, getFileCheckpoints } from './tools/FileCheckpoints';
 import * as nodePath from 'path';
@@ -84,6 +87,30 @@ export function activate(context: vscode.ExtensionContext) {
     const messages = sanitizeMessages((body as { messages?: unknown } | null)?.messages);
     if (!messages) { emit({ t: 'error', message: '訊息格式錯誤。' }); return; }
     await runPhoneChat(messages, ev => emit(ev), signal);
+  }, {
+    enabled: () => vscode.workspace.getConfiguration('amiAiClaw').get<boolean>('pairing.agentEnabled', false),
+    status: async () => {
+      const hub = getRemoteConsole();
+      const cfg = vscode.workspace.getConfiguration('amiAiClaw');
+      return {
+        enabled: cfg.get<boolean>('pairing.agentEnabled', false),
+        panelOpen: !!OllamaChatPanel.currentPanel,
+        ...hub.state, seq: hub.lastSeq,
+        model: cfg.get<string>('model', ''),
+        host: { memUsedPct: Math.round((1 - osMod.freemem() / osMod.totalmem()) * 100), uptimeMin: Math.round(osMod.uptime() / 60) },
+        bridgeConnected: !!getBrowserBridge()?.connected,
+        now: Date.now(),
+      };
+    },
+    subscribe: (since, emit) => getRemoteConsole().subscribe(since, e => emit(e)),
+    run: async prompt => {
+      if (!vscode.workspace.getConfiguration('amiAiClaw').get<boolean>('pairing.agentEnabled', false)) { return { ok: false, error: '電腦端未啟用手機 Agent 控制。' }; }
+      if (!OllamaChatPanel.currentPanel) { await OllamaChatPanel.createOrShow(context); await new Promise(r => setTimeout(r, 1500)); }
+      const p = OllamaChatPanel.currentPanel;
+      return p ? p.remoteRun(prompt) : { ok: false, error: '無法開啟 AmiClaw 面板。' };
+    },
+    stop: () => { OllamaChatPanel.currentPanel?.remoteStop(); return { ok: true }; },
+    permission: allow => OllamaChatPanel.currentPanel?.remotePermission(allow) ?? { ok: false, error: '面板未開啟。' },
   });
   // ── 瀏覽器橋接（OpenHoloTab）：預設關閉；啟用後只監聽 127.0.0.1 ──
   let bridge: BrowserBridge | undefined;

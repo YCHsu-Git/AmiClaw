@@ -36,6 +36,17 @@ export const APP_HTML = `<!DOCTYPE html>
   textarea { flex:1; resize:none; max-height:30vh; min-height:42px; border:0; border-radius:12px; padding:10px 12px; background:#111827; color:#f3f4f6; font:inherit; font-size:1rem; }
   button { border:0; border-radius:12px; padding:0 16px; height:42px; font-size:1rem; background:#2563eb; color:#fff; }
   button.secondary { background:#374151; }
+  #tabs { display:flex; gap:8px; padding:8px 12px; background:#111827; flex:none; }
+  #tabs button { flex:1; height:36px; font-size:.9rem; }
+  #agent { display:none; flex:1; flex-direction:column; min-height:0; }
+  #astat { margin:10px 12px 0; padding:10px 12px; border-radius:12px; background:#1f2937; font-size:.9rem; line-height:1.6; flex:none; }
+  #astat b { font-weight:600; } #astat .sub { color:#9ca3af; font-size:.8rem; word-break:break-word; }
+  #aperm { display:none; margin:10px 12px 0; padding:10px 12px; border-radius:12px; background:#78350f; color:#fef3c7; font-size:.9rem; flex:none; }
+  #aperm pre { white-space:pre-wrap; word-break:break-word; margin:6px 0; font:inherit; max-height:30vh; overflow:auto; }
+  #aperm .row { display:flex; gap:8px; } #aperm button { flex:1; } #aperm .deny { background:#7f1d1d; } #aperm .allow { background:#15803d; }
+  #afeed { flex:1; overflow-y:auto; padding:10px 12px; display:flex; flex-direction:column; gap:6px; font-size:.85rem; }
+  #afeed .t { color:#93c5fd; } #afeed .d { color:#9ca3af; } #afeed .x { color:#fca5a5; } #afeed .p { color:#fcd34d; } #afeed .i { color:#a7f3d0; }
+  #afeed .txt { background:#1f2937; padding:8px 10px; border-radius:10px; white-space:pre-wrap; word-break:break-word; }
   #tools { display:none; padding:8px 14px; background:#111827; gap:8px; flex:none; }
   #tools button { flex:1; height:38px; font-size:.9rem; }
 </style>
@@ -48,6 +59,15 @@ export const APP_HTML = `<!DOCTYPE html>
 </header>
 <div id="tools"><button id="refresh" class="secondary">重新檢查連線</button><button id="clear" class="secondary">清除對話</button><button id="logout" class="secondary">解除配對</button></div>
 <div id="notice"></div>
+<div id="tabs"><button id="tChat">對話</button><button id="tAgent" class="secondary">Agent</button></div>
+<div id="agent">
+  <div id="astat"><b id="aState">連線中…</b><div class="sub" id="aStep"></div><div class="sub" id="aHost"></div></div>
+  <div id="aperm"><b>需要您核准</b><pre id="apermText"></pre><div class="row"><button class="deny" id="apDeny">拒絕</button><button class="allow" id="apAllow">允許一次</button></div></div>
+  <div id="afeed"></div>
+  <div id="abar" style="display:flex;gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:#1f2937;flex:none;align-items:flex-end">
+    <textarea id="ainput" rows="1" placeholder="下達任務給電腦上的 Agent"></textarea><button id="arun">執行</button><button id="astop" class="secondary">停止</button>
+  </div>
+</div>
 <div id="msgs"></div>
 <div id="bar"><textarea id="input" rows="1" placeholder="輸入訊息"></textarea><button id="send">送出</button></div>
 <script>
@@ -147,6 +167,80 @@ export const APP_HTML = `<!DOCTYPE html>
     if (token) { try { await fetch('/api/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + token } }); } catch (e) {} }
     check();
   };
+
+  // ───── Agent 主控台 ─────
+  var mode = 'chat', evAbort = null, lastSeq = 0, pollT = null, feedEl = document.getElementById('afeed'), lastTextEl = null;
+  function aReq(path, body) {
+    return fetch(path, { method: body === undefined ? 'GET' : 'POST', headers: { Authorization: 'Bearer ' + getToken(), 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+  }
+  function feed(cls, text) { lastTextEl = null; var d = document.createElement('div'); d.className = cls; d.textContent = text; feedEl.appendChild(d); while (feedEl.childNodes.length > 200) feedEl.removeChild(feedEl.firstChild); feedEl.scrollTop = feedEl.scrollHeight; }
+  function feedText(text) {
+    if (!lastTextEl) { lastTextEl = document.createElement('div'); lastTextEl.className = 'txt'; feedEl.appendChild(lastTextEl); }
+    lastTextEl.textContent += text; feedEl.scrollTop = feedEl.scrollHeight;
+  }
+  function onEvent(e) {
+    if (e.seq) lastSeq = e.seq;
+    if (e.kind === 'text') feedText(e.text || '');
+    else if (e.kind === 'tool') feed('t', e.text || '');
+    else if (e.kind === 'toolDone') feed(e.ok === false ? 'x' : 'd', (e.ok === false ? '失敗：' : '完成：') + (e.text || ''));
+    else if (e.kind === 'progress') feed('d', e.text || '');
+    else if (e.kind === 'error') feed('x', e.text || '');
+    else if (e.kind === 'permission') { feed('p', '需要核准'); refreshAgent(); }
+    else if (e.kind === 'permissionEnd') refreshAgent();
+    else if (e.kind === 'status') { feed('i', e.running ? '開始執行' : '已結束'); refreshAgent(); }
+    else if (e.kind === 'info') feed('i', e.text || '');
+  }
+  async function streamEvents() {
+    if (evAbort) return; evAbort = new AbortController();
+    try {
+      var res = await aReq('/api/events?since=' + lastSeq);
+      if (!res.ok || !res.body) throw new Error('x');
+      var reader = res.body.getReader(), dec = new TextDecoder(), buf = '';
+      for (;;) {
+        var r = await reader.read(); if (r.done) break;
+        buf += dec.decode(r.value, { stream: true }); var i;
+        while ((i = buf.indexOf('\\n')) >= 0) { var l = buf.slice(0, i); buf = buf.slice(i + 1); if (l.trim()) { try { onEvent(JSON.parse(l)); } catch (e) {} } }
+      }
+    } catch (e) {}
+    evAbort = null;
+    if (mode === 'agent') setTimeout(streamEvents, 3000);
+  }
+  async function refreshAgent() {
+    var st = document.getElementById('aState'), stepEl = document.getElementById('aStep'), host = document.getElementById('aHost'), perm = document.getElementById('aperm');
+    try {
+      var res = await aReq('/api/status');
+      if (res.status === 401) { setToken(null); check(); return; }
+      var j = await res.json(); var a = j.agent;
+      if (!a) { st.textContent = '電腦端版本不支援'; return; }
+      if (!a.enabled) { st.textContent = '電腦端未啟用手機 Agent 控制'; stepEl.textContent = '請在電腦設定開啟「手機配對：允許手機控制 Agent」。'; host.textContent = ''; perm.style.display = 'none'; return; }
+      st.textContent = (a.running ? '執行中' : '閒置') + (a.panelOpen ? '' : '（面板未開啟，下達任務時會自動開啟）');
+      stepEl.textContent = (a.step || '') + (a.lastError ? '\\n最近錯誤：' + a.lastError : '');
+      host.textContent = '模型 ' + (a.model || '未設定') + '　記憶體 ' + a.host.memUsedPct + '%　瀏覽器橋接 ' + (a.bridgeConnected ? '已連線' : '未連線') + '　開機 ' + a.host.uptimeMin + ' 分';
+      if (a.permission) { perm.style.display = 'block'; document.getElementById('apermText').textContent = '[' + a.permission.category + '] ' + a.permission.description; } else perm.style.display = 'none';
+    } catch (e) { st.textContent = '無法連線到電腦'; stepEl.textContent = '請確認電腦開機、VS Code 開啟並且手機已連上 Tailscale。'; host.textContent = ''; }
+  }
+  function setMode(m) {
+    mode = m;
+    var agent = m === 'agent';
+    document.getElementById('agent').style.display = agent ? 'flex' : 'none';
+    msgsEl.style.display = agent ? 'none' : 'flex'; document.getElementById('bar').style.display = agent ? 'none' : 'flex';
+    document.getElementById('tChat').className = agent ? 'secondary' : ''; document.getElementById('tAgent').className = agent ? '' : 'secondary';
+    if (pollT) { clearInterval(pollT); pollT = null; }
+    if (agent) { refreshAgent(); pollT = setInterval(refreshAgent, 3000); streamEvents(); } else if (evAbort) { evAbort.abort(); }
+  }
+  async function runTask() {
+    var inp = document.getElementById('ainput'); var p = inp.value.trim(); if (!p) return;
+    var res = await aReq('/api/agent/run', { prompt: p });
+    var j = {}; try { j = await res.json(); } catch (e) {}
+    if (res.ok) { inp.value = ''; feed('i', '已送出任務'); } else feed('x', j.error || ('失敗 (' + res.status + ')'));
+    refreshAgent();
+  }
+  document.getElementById('tChat').onclick = function () { setMode('chat'); };
+  document.getElementById('tAgent').onclick = function () { setMode('agent'); };
+  document.getElementById('arun').onclick = runTask;
+  document.getElementById('astop').onclick = async function () { await aReq('/api/agent/stop', {}); feed('i', '已要求停止'); refreshAgent(); };
+  document.getElementById('apAllow').onclick = async function () { var r = await aReq('/api/agent/permission', { allow: true }); if (!r.ok) feed('x', '核准失敗'); refreshAgent(); };
+  document.getElementById('apDeny').onclick = async function () { await aReq('/api/agent/permission', { allow: false }); refreshAgent(); };
 
   loadHistory(); renderAll();
   pairIfNeeded().then(check, function () {});

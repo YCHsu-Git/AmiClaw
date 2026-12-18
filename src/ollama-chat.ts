@@ -1,5 +1,6 @@
 // Copyright (c) 2026 YCHsu. All rights reserved.
 // Licensed under the MIT License.
+import { getRemoteConsole } from './remote-console';
 import * as vscode from 'vscode';
 import { getHtmlForWebview } from './webview/WebviewRenderer';
 import * as http from 'http';
@@ -1442,6 +1443,7 @@ export class OllamaChatPanel {
 
   /** 統一的 postToWebview 入口，在 todo 模式下攔截訊息以累積回應文字。 */
   private _postToWebview(msg: Record<string, unknown>): void {
+    try { getRemoteConsole().publish(msg); } catch { /* 遠端主控台不影響面板 */ }
     // ── 新 ToDo 系統：同步進度到 ToDoManager
     if (this._todoIntegration.isTaskRunning()) {
       if (msg.type === 'agentChunk' && typeof msg.text === 'string') {
@@ -1555,6 +1557,24 @@ export class OllamaChatPanel {
    * 由 ToDoManager 呼叫：把 AmiClawToClaudeToDo.md 的任務真正交給 Agent 執行，並回傳最終文字回應。
    * Agent 忙碌時先等待（handleAgent 在忙碌時只會把任務排隊並立刻返回，會被誤判為「已完成」）。
    */
+  /** ── 遠端主控台（手機）呼叫 ── */
+  public get remoteRunning(): boolean { return this._agentExecutor.isAgentRunning(); }
+  public remoteRun(prompt: string): Promise<{ ok: boolean; error?: string }> {
+    if (this._agentExecutor.isAgentRunning()) { return Promise.resolve({ ok: false, error: 'Agent 正在執行，請先停止或等待完成。' }); }
+    getRemoteConsole().note('手機下達任務：' + prompt.slice(0, 120));
+    void this._agentExecutor.handleAgent(prompt, undefined, true, false).catch(e => OllamaChatPanel.log('remote run error: ' + String(e)));
+    return Promise.resolve({ ok: true });
+  }
+  public remoteStop(): void {
+    this._agentExecutor.cancelAgent();
+    if (this._tools.resolvePendingPermission(false)) { this.postMessageToWebview({ type: 'permissionRequestCancel' }); }
+  }
+  public remotePermission(allow: boolean): { ok: boolean; error?: string } {
+    if (!this._tools.hasPendingPermission()) { return { ok: false, error: '目前沒有待核准的操作。' }; }
+    this._tools.resolvePendingPermission(allow);
+    return { ok: true };
+  }
+
   public async runTodoTask(prompt: string): Promise<{ ok: boolean; response?: string; error?: string }> {
     try {
       const deadline = Date.now() + 10 * 60 * 1000;

@@ -42,6 +42,15 @@ export interface TokenStore {
 const MAX_FAILS = 10;           // 每個來源 IP 每分鐘最多失敗次數
 const FAIL_WINDOW_MS = 60_000;
 
+export interface AgentApi {
+  enabled(): boolean;
+  status(): Promise<object>;
+  subscribe(since: number, emit: (line: object) => void): () => void;
+  run(prompt: string): Promise<{ ok: boolean; error?: string }>;
+  stop(): { ok: boolean };
+  permission(allow: boolean): { ok: boolean; error?: string };
+}
+
 export class PairingServer {
   private server?: http.Server | https.Server;
   private readonly pending = new Map<string, number>(); // 配對碼雜湊 → 到期時間戳
@@ -55,7 +64,9 @@ export class PairingServer {
     /** 回傳 false 的來源位址會在連線層直接被切斷。 */
     private readonly allowedAddress?: (addr: string | undefined) => boolean,
     /** 手機聊天處理函式；未提供則 /api/chat 回 404。 */
-    private readonly chatHandler?: (body: unknown, emit: (line: object) => void, signal: AbortSignal) => Promise<void>
+    private readonly chatHandler?: (body: unknown, emit: (line: object) => void, signal: AbortSignal) => Promise<void>,
+    /** 遠端主控台：未提供則 /api/agent/* 與 /api/events 回 404。 */
+    private readonly agentApi?: AgentApi
   ) {
     this.tokens = new Set(store?.load() ?? []);
   }
@@ -259,7 +270,8 @@ export class PairingServer {
 
     if (req.method === 'GET' && path === '/api/status') {
       if (this.isAuthorized(this.bearer(req))) {
-        json(200, { ok: true });
+        if (this.agentApi) { this.agentApi.status().then(a => json(200, { ok: true, agent: a }), () => json(200, { ok: true })); }
+        else { json(200, { ok: true }); }
       } else {
         json(401, { error: 'unauthorized' });
       }
@@ -306,6 +318,42 @@ export class PairingServer {
           .finally(() => { this.chatBusy.delete(tkey); if (!res.writableEnded) { res.end(); } });
       });
       return;
+    }
+
+    if (path.startsWith('/api/agent/') || path === '/api/events') {
+      const api = this.agentApi;
+      if (!api) { json(404, { error: 'not found' }); req.resume(); return; }
+      if (!this.isAuthorized(this.bearer(req))) { this.recordFail(ip); json(401, { error: 'unauthorized' }); req.resume(); return; }
+      if (!api.enabled()) { json(403, { error: 'agent remote disabled' }); req.resume(); return; }
+      if (req.method === 'GET' && path === '/api/events') {
+        const since = Number(new URL(req.url ?? '', 'http://x').searchParams.get('since') ?? 0) || 0;
+        res.writeHead(200, { ...secure, 'Content-Type': 'application/x-ndjson; charset=utf-8', 'X-Accel-Buffering': 'no' });
+        const emit = (line: object) => { if (!res.writableEnded && !res.destroyed) { res.write(JSON.stringify(line) + '\n'); } };
+        const unsub = api.subscribe(since, emit);
+        const hb = setInterval(() => emit({ kind: 'ping' }), 15_000);
+        res.on('close', () => { unsub(); clearInterval(hb); });
+        return;
+      }
+      if (req.method === 'POST') {
+        const chunks: Buffer[] = []; let size = 0; let big = false;
+        req.on('data', (c: Buffer) => { size += c.length; if (size > 65536) { big = true; json(413, { error: 'payload too large' }); req.destroy(); return; } chunks.push(c); });
+        req.on('end', async () => {
+          if (big) { return; }
+          let body: Record<string, unknown> = {};
+          try { body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}; } catch { json(400, { error: 'bad json' }); return; }
+          try {
+            if (path === '/api/agent/run') {
+              const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 16000) : '';
+              if (!prompt) { json(400, { error: 'empty prompt' }); return; }
+              const r = await api.run(prompt); json(r.ok ? 200 : 409, r);
+            } else if (path === '/api/agent/stop') { json(200, api.stop()); }
+            else if (path === '/api/agent/permission') { const r = api.permission(body.allow === true); json(r.ok ? 200 : 409, r); }
+            else { json(404, { error: 'not found' }); }
+          } catch (e) { json(500, { error: e instanceof Error ? e.message : String(e) }); }
+        });
+        return;
+      }
+      json(405, { error: 'method not allowed' }); req.resume(); return;
     }
 
     json(404, { error: 'not found' });

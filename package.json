@@ -792,6 +792,7 @@
             "description": "（選填）HTTPS 私鑰檔路徑。",
             "order": 6
           },
+          "amiAiClaw.pairing.agentEnabled": { "type": "boolean", "default": false, "description": "允許已配對的手機遠端控制 Agent：查看即時狀態、下達任務、停止，並在手機核准或拒絕操作。這等同讓手機取得電腦上 Agent 的能力，請只在 Tailscale 內、確定手機未遺失時開啟。每個需要核准的操作都會顯示在手機上，且不提供「永遠允許」。" },
           "amiAiClaw.pairing.chatEnabled": {
             "type": "boolean",
             "default": true,
