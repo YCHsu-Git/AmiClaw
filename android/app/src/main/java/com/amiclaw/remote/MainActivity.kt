@@ -246,7 +246,7 @@ class MainActivity : Activity() {
         Thread {
             var err: String? = null
             var newId: String? = null
-            var defaultName = authority
+            var defaultName: String = authority ?: ""
             try {
                 val (c, body) = httpJson("$baseUrl/api/pair", null, "POST", JSONObject().put("code", code).toString(), 8000)
                 if (c == 200) {
