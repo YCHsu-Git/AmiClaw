@@ -5,11 +5,11 @@
   "author": "Y.C. Hsu",
   "license": "MIT",
   "version": "1.0.1",
-  "publisher": "localdev",
+  "publisher": "ychsu",
   "icon": "AmiClaw.png",
   "repository": {
     "type": "git",
-    "url": "https://github.com/YCHsu661121/AmiClaw.git"
+    "url": "https://github.com/YCHsu-Git/AmiClaw.git"
   },
   "engines": {
     "vscode": "^1.90.0"
@@ -792,7 +792,11 @@
             "description": "（選填）HTTPS 私鑰檔路徑。",
             "order": 6
           },
-          "amiAiClaw.pairing.agentEnabled": { "type": "boolean", "default": false, "description": "允許已配對的手機遠端控制 Agent：查看即時狀態、下達任務、停止，並在手機核准或拒絕操作。這等同讓手機取得電腦上 Agent 的能力，請只在 Tailscale 內、確定手機未遺失時開啟。每個需要核准的操作都會顯示在手機上，且不提供「永遠允許」。" },
+          "amiAiClaw.pairing.agentEnabled": {
+            "type": "boolean",
+            "default": false,
+            "description": "允許已配對的手機遠端控制 Agent：查看即時狀態、下達任務、停止，並在手機核准或拒絕操作。這等同讓手機取得電腦上 Agent 的能力，請只在 Tailscale 內、確定手機未遺失時開啟。每個需要核准的操作都會顯示在手機上，且不提供「永遠允許」。"
+          },
           "amiAiClaw.pairing.chatEnabled": {
             "type": "boolean",
             "default": true,
@@ -976,10 +980,31 @@
         "title": "管家（Teams 監控與系統回報）",
         "order": 6.7,
         "properties": {
-          "amiAiClaw.butler.enabled": { "type": "boolean", "default": false, "order": 0, "description": "啟用智能管家：定期讀取已登入的 Teams 網頁版（需 OpenHoloTab 橋接），以本機模型摘要、判斷重要性、擬回覆草稿，並回報電腦與系統異常。訊息只在本機處理，只保存摘要，不保存原文；對外送出一律需您逐次確認。" },
-          "amiAiClaw.butler.intervalMin": { "type": "number", "default": 5, "minimum": 1, "order": 1, "description": "管家檢查間隔（分鐘）。" },
-          "amiAiClaw.butler.model": { "type": "string", "default": "", "order": 2, "description": "管家使用的 Ollama 模型；空白表示使用目前預設模型。" },
-          "amiAiClaw.butler.notifyWhatsApp": { "type": "boolean", "default": true, "order": 3, "description": "緊急事項與系統異常同時以 WhatsApp 通知您（需已連線 WhatsApp）。" }
+          "amiAiClaw.butler.enabled": {
+            "type": "boolean",
+            "default": false,
+            "order": 0,
+            "description": "啟用智能管家：定期讀取已登入的 Teams 網頁版（需 OpenHoloTab 橋接），以本機模型摘要、判斷重要性、擬回覆草稿，並回報電腦與系統異常。訊息只在本機處理，只保存摘要，不保存原文；對外送出一律需您逐次確認。"
+          },
+          "amiAiClaw.butler.intervalMin": {
+            "type": "number",
+            "default": 5,
+            "minimum": 1,
+            "order": 1,
+            "description": "管家檢查間隔（分鐘）。"
+          },
+          "amiAiClaw.butler.model": {
+            "type": "string",
+            "default": "",
+            "order": 2,
+            "description": "管家使用的 Ollama 模型；空白表示使用目前預設模型。"
+          },
+          "amiAiClaw.butler.notifyWhatsApp": {
+            "type": "boolean",
+            "default": true,
+            "order": 3,
+            "description": "緊急事項與系統異常同時以 WhatsApp 通知您（需已連線 WhatsApp）。"
+          }
         }
       },
       {
@@ -995,5 +1020,30 @@
         }
       }
     ]
-  }
+  },
+  "bugs": {
+    "url": "https://github.com/YCHsu-Git/AmiClaw/issues"
+  },
+  "homepage": "https://github.com/YCHsu-Git/AmiClaw#readme",
+  "categories": [
+    "AI",
+    "Chat",
+    "Other"
+  ],
+  "keywords": [
+    "ollama",
+    "local llm",
+    "ai assistant",
+    "agent",
+    "chat",
+    "whatsapp",
+    "teams",
+    "privacy",
+    "offline"
+  ],
+  "galleryBanner": {
+    "color": "#111827",
+    "theme": "dark"
+  },
+  "pricing": "Free"
 }

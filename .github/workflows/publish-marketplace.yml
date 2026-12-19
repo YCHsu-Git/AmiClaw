@@ -1,0 +1,29 @@
+name: Publish to Marketplace
+
+# 推送標籤 v* 時，若已設定 VSCE_PAT（Marketplace 的 Personal Access Token），就把相同版本發佈到 VS Code Marketplace。
+# 未設定 VSCE_PAT 時只會顯示警告並略過，不影響 GitHub Release。
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
+      - run: npm run compile
+      - name: Publish
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ -z "$VSCE_PAT" ]; then
+            echo "::warning::未設定 VSCE_PAT，略過 Marketplace 發佈。"
+            exit 0
+          fi
+          npx --yes @vscode/vsce publish --pat "$VSCE_PAT" --no-dependencies

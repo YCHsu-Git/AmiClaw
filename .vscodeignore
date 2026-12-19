@@ -36,3 +36,16 @@ _explore*
 ToDo.md
 task_history.json
 memory_keeper.py
+android/**
+docs/**
+archive/**
+memory/**
+scripts/**
+ToDo.md
+Dockerfile
+docker-compose.yml
+knip.json
+memory_keeper.py
+AMI-AiClaw.png
+AmiClaw.ico
+.github/**
