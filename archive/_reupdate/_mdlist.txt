@@ -1,0 +1,12 @@
+.amiclaw\memory\session-notes.md | 0 B | 0 lines
+.github\skills\pdf-table-to-csv\SKILL.md | 4120 B | 77 lines
+README.md | 488779 B | 8428 lines
+ToDo.md | 76192 B | 382 lines
+archive\README_legacy_md_index.md | 488779 B | 8428 lines
+docs\PROJECT_OVERVIEW.md | 5883 B | 114 lines
+docs\architecture-and-roadmap.md | 54386 B | 903 lines
+docs\md-organization-history.md | 25012 B | 374 lines
+docs\refactoring-reports.md | 101887 B | 1810 lines
+docs\uefi-code-review.md | 194978 B | 2281 lines
+memory\INDEX.md | 622 B | 10 lines
+memory\README.md | 2100 B | 47 lines
