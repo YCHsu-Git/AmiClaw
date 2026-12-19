@@ -22,6 +22,10 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.ScrollView
+import android.os.Handler
+import android.os.Looper
+import org.json.JSONArray
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.google.mlkit.vision.barcode.common.Barcode
@@ -32,13 +36,18 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * AmiClaw 手機 App：原生配對（貼上連結或掃描 QR）＋ 以 WebView 顯示電腦提供的主控台。
- * token 以 Android Keystore 加密儲存；WebView 只允許載入已配對的那一台主機。
+ * AmiClaw 手機 App：可配對多台電腦／同一台電腦的多個 VS Code 視窗（每個視窗是一個 AmiClaw 實例），
+ * 清單即時顯示在線、執行中、待核准。token 以 Android Keystore 加密儲存；WebView 只載入被點選的那個實例。
  */
 class MainActivity : Activity() {
     private lateinit var prefs: SharedPreferences
     private var web: WebView? = null
     private var injected = false
+    private var screen = "list"
+    private val ui = Handler(Looper.getMainLooper())
+    private var pollRunnable: Runnable? = null
+
+    class Pairing(val id: String, var name: String, val base: String, val token: String)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -48,40 +57,169 @@ class MainActivity : Activity() {
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
         )
-        render()
+        migrateOld()
+        if (loadAll().isEmpty()) showPair(null) else showList()
         checkUpdate(false)
     }
 
-    private fun base(): String? = prefs.getString("base", null)
-    private fun token(): String? = prefs.getString("token", null)
+    override fun onDestroy() { stopPolling(); super.onDestroy() }
 
-    private fun render() {
-        if (base() != null && token() != null) showConsole() else showPair(null)
+    // ───────── 儲存 ─────────
+    private fun loadAll(): MutableList<Pairing> {
+        val out = mutableListOf<Pairing>()
+        try {
+            val arr = JSONArray(prefs.getString("pairings", "[]"))
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                out.add(Pairing(o.getString("id"), o.getString("name"), o.getString("base"), o.getString("token")))
+            }
+        } catch (_: Exception) { }
+        return out
+    }
+
+    private fun saveAll(list: List<Pairing>) {
+        val arr = JSONArray()
+        for (p in list) arr.put(JSONObject().put("id", p.id).put("name", p.name).put("base", p.base).put("token", p.token))
+        prefs.edit().putString("pairings", arr.toString()).apply()
+    }
+
+    /** 舊版只存一組 base/token，升級後轉成清單的第一筆。 */
+    private fun migrateOld() {
+        val b = prefs.getString("base", null); val t = prefs.getString("token", null)
+        if (b != null && t != null && loadAll().isEmpty()) {
+            saveAll(listOf(Pairing(java.util.UUID.randomUUID().toString(), "AmiClaw", b, t)))
+        }
+        if (b != null || t != null) prefs.edit().remove("base").remove("token").apply()
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-    // ───────── 配對畫面 ─────────
-    private fun showPair(message: String?) {
-        web = null
+    private fun label(text: String, size: Float, color: String) = TextView(this).apply {
+        this.text = text; textSize = size; setTextColor(Color.parseColor(color))
+    }
+
+    private fun httpJson(url: String, token: String?, method: String = "GET", body: String? = null, timeout: Int = 4000): Pair<Int, String> {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.requestMethod = method; c.connectTimeout = timeout; c.readTimeout = timeout
+        if (token != null) c.setRequestProperty("Authorization", "Bearer $token")
+        if (body != null) { c.doOutput = true; c.setRequestProperty("Content-Type", "application/json"); c.outputStream.use { it.write(body.toByteArray()) } }
+        val code = c.responseCode
+        val text = try { (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.readText() ?: "" } catch (_: Exception) { "" }
+        return Pair(code, text)
+    }
+
+    // ───────── 實例清單 ─────────
+    private fun stopPolling() { pollRunnable?.let { ui.removeCallbacks(it) }; pollRunnable = null }
+
+    private fun showList() {
+        screen = "list"; web = null; stopPolling()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(48), dp(20), dp(20))
-            setBackgroundColor(Color.parseColor("#111827"))
+            setPadding(dp(16), dp(40), dp(16), dp(12)); setBackgroundColor(Color.parseColor("#111827"))
         }
-        fun label(text: String, size: Float, color: String) = TextView(this).apply {
-            this.text = text; textSize = size; setTextColor(Color.parseColor(color))
-        }
-        root.addView(label("AmiClaw", 26f, "#f3f4f6"))
-        root.addView(label("在電腦執行「產生手機配對連結」，然後在這裡掃描 QR 或貼上連結。手機需已連上 Tailscale。", 14f, "#9ca3af").apply { setPadding(0, dp(8), 0, dp(20)) })
+        root.addView(label("AmiClaw", 24f, "#f3f4f6"))
+        root.addView(label("已配對的電腦與視窗（每個 VS Code 視窗是一個實例）", 12f, "#9ca3af").apply { setPadding(0, dp(4), 0, dp(10)) })
+        val btns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        btns.addView(Button(this).apply { text = "新增配對"; setOnClickListener { showPair(null) } })
+        btns.addView(Button(this).apply { text = "檢查更新"; setOnClickListener { checkUpdate(true) } })
+        root.addView(btns)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply { addView(box) }
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        setContentView(root)
 
+        val rows = mutableListOf<Triple<Pairing, TextView, TextView>>()
+        for (p in loadAll()) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(Color.parseColor("#1f2937")); setPadding(dp(14), dp(12), dp(14), dp(12))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) }
+                setOnClickListener { showConsole(p) }
+                setOnLongClickListener { manage(p); true }
+            }
+            val st = label("連線中…", 14f, "#9ca3af")
+            val sub = label(Uri.parse(p.base).authority ?: p.base, 12f, "#9ca3af")
+            card.addView(label(p.name, 17f, "#f3f4f6")); card.addView(sub); card.addView(st)
+            box.addView(card); rows.add(Triple(p, sub, st))
+        }
+        box.addView(label("點選進入；長按可重新命名或解除配對。", 12f, "#6b7280").apply { setPadding(0, dp(14), 0, 0) })
+
+        val poll = object : Runnable {
+            override fun run() {
+                if (screen != "list") return
+                for ((p, sub, st) in rows) refreshRow(p, sub, st)
+                ui.postDelayed(this, 5000)
+            }
+        }
+        pollRunnable = poll
+        poll.run()
+    }
+
+    private fun refreshRow(p: Pairing, sub: TextView, st: TextView) {
+        Thread {
+            var text: String; var color: String; var subText: String? = null
+            try {
+                val (code, body) = httpJson(p.base + "/api/status", p.token, timeout = 3000)
+                if (code == 401) { text = "配對已失效，請解除後重新配對"; color = "#fca5a5" }
+                else if (code != 200) { text = "電腦端回應異常（$code）"; color = "#fca5a5" }
+                else {
+                    val a = JSONObject(body).optJSONObject("agent")
+                    if (a == null) { text = "在線"; color = "#86efac" }
+                    else {
+                        val ws = a.optString("workspace", "")
+                        if (ws.isNotEmpty()) subText = (Uri.parse(p.base).authority ?: "") + "　工作區：" + ws
+                        if (!a.optBoolean("enabled", false)) { text = "在線　（Agent 控制未啟用）"; color = "#86efac" }
+                        else if (a.optJSONObject("permission") != null) { text = "在線　待您核准"; color = "#fcd34d" }
+                        else if (a.optBoolean("running", false)) { text = "在線　執行中：" + a.optString("step", ""); color = "#86efac" }
+                        else { text = "在線　閒置"; color = "#86efac" }
+                    }
+                }
+            } catch (e: Exception) { text = "離線（請確認電腦開機、VS Code 開啟、手機已連上 Tailscale）"; color = "#9ca3af" }
+            runOnUiThread { st.text = text; st.setTextColor(Color.parseColor(color)); if (subText != null) sub.text = subText }
+        }.start()
+    }
+
+    private fun manage(p: Pairing) {
+        AlertDialog.Builder(this).setTitle(p.name)
+            .setItems(arrayOf("重新命名", "解除配對")) { _, which ->
+                if (which == 0) rename(p) else unpair(p)
+            }.show()
+    }
+
+    private fun rename(p: Pairing) {
+        val input = EditText(this).apply { setText(p.name); setSingleLine(true) }
+        AlertDialog.Builder(this).setTitle("名稱").setView(input)
+            .setPositiveButton("確定") { _, _ ->
+                val n = input.text.toString().trim()
+                if (n.isNotEmpty()) {
+                    val all = loadAll(); all.firstOrNull { it.id == p.id }?.name = n.take(30); saveAll(all); showList()
+                }
+            }.setNegativeButton("取消", null).show()
+    }
+
+    private fun unpair(p: Pairing) {
+        saveAll(loadAll().filter { it.id != p.id })
+        Thread { try { httpJson(p.base + "/api/logout", p.token, "POST", "{}", 5000) } catch (_: Exception) { } }.start()
+        if (loadAll().isEmpty()) showPair("已解除配對。") else showList()
+    }
+
+    // ───────── 配對畫面 ─────────
+    private fun showPair(message: String?) {
+        screen = "pair"; web = null; stopPolling()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(48), dp(20), dp(20)); setBackgroundColor(Color.parseColor("#111827"))
+        }
+        root.addView(label("新增配對", 24f, "#f3f4f6"))
+        root.addView(label("在電腦的 VS Code 執行「產生手機配對連結」，然後在這裡掃描 QR 或貼上連結。每個 VS Code 視窗各自配對一次。手機需已連上 Tailscale。", 14f, "#9ca3af").apply { setPadding(0, dp(8), 0, dp(20)) })
         val input = EditText(this).apply {
             hint = "貼上配對連結"; setHintTextColor(Color.parseColor("#6b7280"))
             setTextColor(Color.parseColor("#f3f4f6")); setSingleLine(true)
         }
         val status = label(message ?: "", 14f, "#fca5a5").apply { setPadding(0, dp(12), 0, 0) }
-        val pair = Button(this).apply { text = "配對"; setOnClickListener { doPair(input.text.toString().trim(), status) } }
-        val scan = Button(this).apply {
+        root.addView(input)
+        root.addView(Button(this).apply { text = "配對"; setOnClickListener { doPair(input.text.toString().trim(), status) } })
+        root.addView(Button(this).apply {
             text = "掃描 QR"
             setOnClickListener {
                 val opts = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
@@ -89,8 +227,9 @@ class MainActivity : Activity() {
                     .addOnSuccessListener { code -> doPair(code.rawValue ?: "", status) }
                     .addOnFailureListener { e -> status.text = "掃描失敗：" + (e.message ?: "未知錯誤") }
             }
-        }
-        root.addView(input); root.addView(pair); root.addView(scan); root.addView(status)
+        })
+        if (loadAll().isNotEmpty()) root.addView(Button(this).apply { text = "返回清單"; setOnClickListener { showList() } })
+        root.addView(status)
         setContentView(root)
     }
 
@@ -106,42 +245,48 @@ class MainActivity : Activity() {
         val baseUrl = "$scheme://$authority"
         Thread {
             var err: String? = null
+            var newId: String? = null
+            var defaultName = authority
             try {
-                val c = URL("$baseUrl/api/pair").openConnection() as HttpURLConnection
-                c.requestMethod = "POST"; c.connectTimeout = 8000; c.readTimeout = 8000; c.doOutput = true
-                c.setRequestProperty("Content-Type", "application/json")
-                c.outputStream.use { it.write(JSONObject().put("code", code).toString().toByteArray()) }
-                if (c.responseCode == 200) {
-                    val t = JSONObject(c.inputStream.bufferedReader().readText()).getString("token")
-                    prefs.edit().putString("base", baseUrl).putString("token", t).apply()
-                } else err = "配對碼無效、已過期或已使用（${c.responseCode}）。請在電腦重新產生連結。"
+                val (c, body) = httpJson("$baseUrl/api/pair", null, "POST", JSONObject().put("code", code).toString(), 8000)
+                if (c == 200) {
+                    val t = JSONObject(body).getString("token")
+                    try {
+                        val (_, sb) = httpJson("$baseUrl/api/status", t, timeout = 3000)
+                        val ws = JSONObject(sb).optJSONObject("agent")?.optString("workspace", "") ?: ""
+                        if (ws.isNotEmpty()) defaultName = ws
+                    } catch (_: Exception) { }
+                    val all = loadAll()
+                    val existing = all.firstOrNull { it.base == baseUrl }
+                    val id = existing?.id ?: java.util.UUID.randomUUID().toString()
+                    val name = existing?.name ?: defaultName.take(30)
+                    saveAll(all.filter { it.base != baseUrl } + Pairing(id, name, baseUrl, t))
+                    newId = id
+                } else err = "配對碼無效、已過期或已使用（$c）。請在電腦重新產生連結。"
             } catch (e: Exception) {
                 err = "無法連線到電腦，請確認手機已連上 Tailscale。"
             }
             runOnUiThread {
-                if (err == null) { injected = false; render() }
+                if (err == null) { showList(); loadAll().firstOrNull { it.id == newId }?.let { rename(it) } }
                 else { status.setTextColor(Color.parseColor("#fca5a5")); status.text = err }
             }
         }.start()
     }
 
     // ───────── 主控台（WebView） ─────────
-    private fun showConsole() {
-        val baseUrl = base()!!
-        val tok = token()!!
-        val host = Uri.parse(baseUrl).authority
-
+    private fun showConsole(p: Pairing) {
+        screen = "console"; stopPolling(); injected = false
+        val host = Uri.parse(p.base).authority
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#1f2937")); setPadding(dp(12), dp(4), dp(8), dp(4))
         }
         bar.addView(TextView(this).apply {
-            text = "AmiClaw　$host"; setTextColor(Color.parseColor("#9ca3af")); textSize = 12f
+            text = p.name; setTextColor(Color.parseColor("#e5e7eb")); textSize = 13f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        bar.addView(Button(this).apply { text = "檢查更新"; textSize = 12f; setOnClickListener { checkUpdate(true) } })
+        bar.addView(Button(this).apply { text = "清單"; textSize = 12f; setOnClickListener { showList() } })
         bar.addView(Button(this).apply { text = "重新整理"; textSize = 12f; setOnClickListener { web?.reload() } })
-        bar.addView(Button(this).apply { text = "解除配對"; textSize = 12f; setOnClickListener { unpair() } })
 
         val w = WebView(this)
         w.settings.javaScriptEnabled = true
@@ -150,14 +295,11 @@ class MainActivity : Activity() {
         w.settings.allowContentAccess = false
         w.setBackgroundColor(Color.parseColor("#111827"))
         w.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                // 只允許留在已配對的主機；其他一律不開啟
-                return request.url.authority != host
-            }
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = request.url.authority != host
             override fun onPageFinished(view: WebView, url: String?) {
                 if (injected) return
                 injected = true
-                val t = JSONObject.quote(tok)
+                val t = JSONObject.quote(p.token)
                 view.evaluateJavascript(
                     "(function(){try{if(localStorage.getItem('amiClawToken')!==$t){localStorage.setItem('amiClawToken',$t);location.reload();}}catch(e){}})()",
                     null
@@ -165,31 +307,11 @@ class MainActivity : Activity() {
             }
         }
         web = w
-
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(bar)
         root.addView(w, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
-        w.loadUrl("$baseUrl/")
-    }
-
-    private fun unpair() {
-        val b = base(); val t = token()
-        prefs.edit().clear().apply()
-        injected = false
-        if (b != null && t != null) {
-            Thread {
-                try {
-                    val c = URL("$b/api/logout").openConnection() as HttpURLConnection
-                    c.requestMethod = "POST"; c.connectTimeout = 5000; c.readTimeout = 5000
-                    c.setRequestProperty("Authorization", "Bearer $t")
-                    c.responseCode
-                } catch (_: Exception) { }
-            }.start()
-        }
-        web?.clearCache(true)
-        web?.evaluateJavascript("try{localStorage.clear()}catch(e){}", null)
-        showPair("已解除配對。")
+        w.loadUrl(p.base + "/")
     }
 
     // ───────── 自動更新（從本專案 GitHub Release 取得） ─────────
@@ -287,6 +409,8 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         val w = web
-        if (w != null && w.canGoBack()) w.goBack() else super.onBackPressed()
+        if (screen == "console") { if (w != null && w.canGoBack()) w.goBack() else showList() }
+        else if (screen == "pair" && loadAll().isNotEmpty()) showList()
+        else super.onBackPressed()
     }
 }

@@ -95,6 +95,7 @@ export function activate(context: vscode.ExtensionContext) {
       return {
         enabled: cfg.get<boolean>('pairing.agentEnabled', false),
         panelOpen: !!OllamaChatPanel.currentPanel,
+        workspace: (vscode.workspace.workspaceFolders?.[0]?.name ?? '').slice(0, 40),
         ...hub.state, seq: hub.lastSeq,
         model: cfg.get<string>('model', ''),
         host: { memUsedPct: Math.round((1 - osMod.freemem() / osMod.totalmem()) * 100), uptimeMin: Math.round(osMod.uptime() / 60) },
