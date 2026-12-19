@@ -23,9 +23,20 @@ jobs:
           "$SM" "platforms;android-34" "build-tools;34.0.0"
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.9' }
+      - name: Signing key (from secrets)
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/amiclaw.jks"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/amiclaw.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::未設定 ANDROID_KEYSTORE_B64：改用臨時金鑰簽章，這個 APK 無法用於自動更新。"
+          fi
       - name: Build APK
         working-directory: android
         env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           APP_VERSION_NAME: ${{ github.ref_type == 'tag' && github.ref_name || '0.0.0-dev' }}
           APP_VERSION_CODE: ${{ github.run_number }}
         run: gradle --no-daemon assembleRelease

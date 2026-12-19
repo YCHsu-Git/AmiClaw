@@ -13,11 +13,23 @@ android {
         versionCode = (System.getenv("APP_VERSION_CODE") ?: "1").toInt()
         versionName = System.getenv("APP_VERSION_NAME") ?: "0.1.0"
     }
+    // 固定簽章金鑰（由 CI 的 secrets 提供）：自動更新要求新舊版本簽章一致，否則系統會拒絕安裝。
+    val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+    signingConfigs {
+        if (ksPath != null) {
+            create("amiclaw") {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = "amiclaw"
+                keyPassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+    buildFeatures { buildConfig = true }
     buildTypes {
         release {
             isMinifyEnabled = false
-            // 以 debug 金鑰簽章，讓 APK 可直接側載安裝（不上架商店）
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (ksPath != null) signingConfigs.getByName("amiclaw") else signingConfigs.getByName("debug")
         }
     }
     compileOptions {
