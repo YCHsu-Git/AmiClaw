@@ -19,8 +19,8 @@ import android.widget.TextView
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.google.mlkit.vision.barcode.common.Barcode
-import com.google.android.gms.code_scanner.GmsBarcodeScannerOptions
-import com.google.android.gms.code_scanner.GmsBarcodeScanning
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
