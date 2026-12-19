@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 配對伺服器僅在 Tailscale（WireGuard 加密）內以 HTTP 提供，因此允許明文；App 只會連線到您配對的那一台。 -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

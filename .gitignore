@@ -19,3 +19,8 @@ tools/decode_atlascode.py
 .amiclaw/pending_diff.patch
 /task_history.json
 ToDo.md.bak
+
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
