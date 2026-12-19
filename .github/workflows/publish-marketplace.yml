@@ -26,4 +26,4 @@ jobs:
             echo "::warning::未設定 VSCE_PAT，略過 Marketplace 發佈。"
             exit 0
           fi
-          npx --yes @vscode/vsce publish --pat "$VSCE_PAT" --no-dependencies
+          npx --yes @vscode/vsce publish --pat "$VSCE_PAT"
