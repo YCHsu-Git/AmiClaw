@@ -1,4 +1,5 @@
 ﻿import { BrowserBridge, newBridgeToken, setBrowserBridge } from './browser-bridge';
+import { refreshIntegrationFlags } from './context/IntegrationFlags';
 import { getRemoteConsole } from './remote-console';
 import { getBrowserBridge } from './browser-bridge';
 import * as osMod from 'os';
@@ -133,6 +134,8 @@ export function activate(context: vscode.ExtensionContext) {
     setFileCheckpoints(new FileCheckpointStore(nodePath.join(context.globalStorageUri.fsPath, 'checkpoints', h)));
   } catch { /* 無法建立還原點儲存區時停用此功能 */ }
   void syncBridge();
+  void refreshIntegrationFlags();
+  context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(ev => { if (ev.affectsConfiguration('amiAiClaw')) { void refreshIntegrationFlags(); } }));
   const butlerSvc = new ButlerService(context);
   butlerSvc.sync();
   context.subscriptions.push(butlerSvc, vscode.workspace.onDidChangeConfiguration(ev => { if (ev.affectsConfiguration('amiAiClaw.butler')) { butlerSvc.sync(); } }));

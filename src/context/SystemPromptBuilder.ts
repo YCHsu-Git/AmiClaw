@@ -1,3 +1,4 @@
+import { getIntegrationFlags, trimOverview } from './IntegrationFlags';
 /**
  * SystemPromptBuilder
  *
@@ -302,9 +303,9 @@ ${AGENT_EXECUTION_RULES}
 
 ${CODE_ANALYSIS_METHOD}
 
-${AGENT_TOOLS_OVERVIEW}
+${trimOverview(AGENT_TOOLS_OVERVIEW)}
 
-${AGENT_ATLASSIAN_RULES}
+${getIntegrationFlags().jira ? AGENT_ATLASSIAN_RULES : ''}
 ${persona ? `\n## 使用者自訂指示（amiAiClaw.systemPrompt）\n\n${persona}` : ''}
 ${pr ? `\n## Project Rules (RULES.md)\n\n${pr}` : ''}
 ${ltm ? `\n## 長期記憶\n${ltm}` : ''}

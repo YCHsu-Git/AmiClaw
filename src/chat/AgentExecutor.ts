@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { filterToolsByIntegration } from '../context/IntegrationFlags';
 import { getFileCheckpoints } from '../tools/FileCheckpoints';
 import { DEFAULT_COMPACTABLE_TOOLS } from '../context/MicroCompactor';
 import { estimateTokensRough, messageTokenText } from '../context/TokenBudgetManager';
@@ -2113,10 +2114,11 @@ export class AgentExecutor {
     const mode = cfg.get<string>('agentToolMode', 'auto');
     const ctx = this._modelContextLength;
     const compact = mode === 'compact' || (mode === 'auto' && ctx > 0 && ctx <= 40000);
-    if (!compact) { this._lastToolsSent = undefined; return this._services.agentTools; }
+    if (!compact) { const t = filterToolsByIntegration(this._services.agentTools as Array<{ function?: { name?: string } }>); this._lastToolsSent = t; return t; }
     if (!this._runTools) { const { COMPACT_TOOLS } = await import('../tools/ToolRegistry'); this._runTools = [...COMPACT_TOOLS]; }
-    this._lastToolsSent = this._runTools;
-    return this._runTools;
+    const t = filterToolsByIntegration(this._runTools as Array<{ function?: { name?: string } }>);
+    this._lastToolsSent = t;
+    return t;
   }
 
   /** 主 Agent 的 search_tools：把找到的工具加入本次任務的工具集。 */
