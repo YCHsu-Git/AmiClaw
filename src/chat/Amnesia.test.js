@@ -44,8 +44,8 @@ test('estimateTokens: CJK and code are no longer underestimated', () => {
 
 test('num_ctx: configured value is sent as options, 0 disables the override', () => {
   _cfg = {};
-  assert.equal(getConfiguredNumCtx(), 32768);
-  assert.deepEqual(getOllamaOptions(), { options: { num_ctx: 32768 } });
+  assert.equal(getConfiguredNumCtx(), 131072);
+  assert.deepEqual(getOllamaOptions(), { options: { num_ctx: 131072 } });
   _cfg = { numCtx: 65536 };
   assert.deepEqual(getOllamaOptions(), { options: { num_ctx: 65536 } });
   _cfg = { numCtx: 0 };
