@@ -156,6 +156,9 @@ export const CORE_TOOLS = (AGENT_TOOLS as { type: string; function: { name: stri
 export const EXTRA_TOOLS = (AGENT_TOOLS as { type: string; function: { name: string; description: string } }[])
   .filter(t => !CORE_TOOL_NAMES.has(t.function.name));
 
+/** 精簡工具集：只含常駐核心工具＋search_tools，其餘依需要由 search_tools 解鎖（可省下約 9K token）。 */
+export const COMPACT_TOOLS_NAMES = CORE_TOOL_NAMES;
+
 /** Full set including meta-tools (for execution dispatch). */
 export const ALL_TOOLS = [...AGENT_TOOLS, SEARCH_TOOLS_TOOL, WORKFLOW_RUN_TOOL, WORKFLOW_LIST_TOOL, WORKFLOW_STATUS_TOOL, WORKFLOW_CANCEL_TOOL, WORKFLOW_STEP_DONE_TOOL];
 
@@ -363,3 +366,5 @@ export function formatToolTitle(name: string, args: Record<string, unknown>): st
     default: return name;
   }
 }
+
+export const COMPACT_TOOLS = (ALL_TOOLS as { type: string; function: { name: string } }[]).filter(t => CORE_TOOL_NAMES.has(t.function.name));

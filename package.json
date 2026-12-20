@@ -329,6 +329,14 @@
             "description": "每次呼叫 Ollama 時帶入的 num_ctx（context window，單位 token）。Ollama 預設只用伺服器端的小視窗並靜默截斷超長 prompt，會讓 Agent 忘記 system prompt 與先前對話。預設 32768（Agent 的 system prompt 約 5K + 工具定義約 7K token，低於 16K 幾乎沒有對話空間）；VRAM 不足時請調低（太大會使 Ollama 把部分層卸載到 CPU 而變慢），模型支援時可調得更高。設為 0 代表不覆寫、沿用 Ollama 伺服器預設（不建議）。壓縮門檻與 context 使用率皆以 min(模型上限, numCtx) 計算。僅影響 Ollama 模型；openai:: / copilot:: 模型不受影響。",
             "order": 7
           },
+          "amiAiClaw.agentToolMode": {
+            "type": "string",
+            "enum": ["auto", "compact", "full"],
+            "enumDescriptions": ["自動：context 視窗 40000 token 以下用精簡，否則完整", "精簡：只送核心工具（約 3.4K token），其他工具由模型呼叫 search_tools 解鎖", "完整：每次都送全部工具（約 13K token）"],
+            "default": "auto",
+            "order": 7.5,
+            "description": "Agent 每次呼叫模型時附上的工具定義範圍。完整模式約佔 13K token，在 32K 視窗下會擠壓對話空間並頻繁壓縮；精簡模式只送常用核心工具，其餘工具由模型以 search_tools 依需要解鎖。"
+          },
           "amiAiClaw.keepAlive": {
             "type": "string",
             "default": "30m",

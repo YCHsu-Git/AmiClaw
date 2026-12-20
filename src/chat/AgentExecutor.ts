@@ -400,6 +400,7 @@ export class AgentExecutor {
       return;
     }
     this._agentRunning = true;
+    this._runTools = undefined;
     try { getFileCheckpoints()?.beginRun(userPrompt); } catch { /* 還原點失敗不影響任務 */ }
     this._agentCancel = false;
     this._agentProgress = 0;
@@ -896,7 +897,7 @@ export class AgentExecutor {
 
         let result: string;
         try {
-          result = await this._callbacks.executeTool(fn.name, args, this._abortController.signal);
+          result = fn.name === 'search_tools' ? await this._searchToolsMain(args) : await this._callbacks.executeTool(fn.name, args, this._abortController.signal);
         } catch (e) {
           result = '工具錯誤：' + (e instanceof Error ? e.message : String(e));
         }
@@ -985,6 +986,7 @@ export class AgentExecutor {
     }
 
     this._agentRunning = true;
+    this._runTools = undefined;
     try { getFileCheckpoints()?.beginRun(userPrompt); } catch { /* 還原點失敗不影響任務 */ }
     this._runSessionId = this._callbacks.getActiveSessionId(); // 鎖定本次執行所屬 session：執行中切換分頁不可影響寫入目標
     this._runChatHistory = this._callbacks.getChatHistory();
@@ -1290,13 +1292,14 @@ export class AgentExecutor {
           }, 15_000);
         }
 
+        const requestTools = await this._toolsForRequest();
         try {
           this._callbacks.log(`[Agent step=${step}] calling ${isOpenAICompat ? 'openaiCompat' : isOllama ? 'ollama' : 'copilot'} url=${baseUrl}`);
           response = model.startsWith('copilot::')
-            ? await this._services.copilotChatCallWithCts(model.slice('copilot::'.length), this._agentMessages, this._services.agentTools, this._abortController.signal)
+            ? await this._services.copilotChatCallWithCts(model.slice('copilot::'.length), this._agentMessages, requestTools, this._abortController.signal)
             : isOpenAICompat
-              ? await this._services.openaiCompatChatCallStream(baseUrl, openAiModel, this._agentMessages, this._services.agentTools, onTextChunk, onStats, onThinkChunk, this._abortController.signal)
-              : await this._services.ollamaChatCallStream(baseUrl, model, this._agentMessages, this._services.agentTools, onThinkChunk, onTextChunk, onStats, this._abortController.signal);
+              ? await this._services.openaiCompatChatCallStream(baseUrl, openAiModel, this._agentMessages, requestTools, onTextChunk, onStats, onThinkChunk, this._abortController.signal)
+              : await this._services.ollamaChatCallStream(baseUrl, model, this._agentMessages, requestTools, onThinkChunk, onTextChunk, onStats, this._abortController.signal);
 
           if (response && !isOllama && !isOpenAICompat) {
             this._callbacks.trackUsage(
@@ -1437,7 +1440,7 @@ export class AgentExecutor {
             let result: string;
             let isError = false;
             try {
-              result = await this._callbacks.executeTool(fn.name, args, this._abortController.signal);
+              result = fn.name === 'search_tools' ? await this._searchToolsMain(args) : await this._callbacks.executeTool(fn.name, args, this._abortController.signal);
             } catch (error) {
               result = '錯誤：' + (error instanceof Error ? error.message : String(error));
               isError = true;
@@ -2102,11 +2105,36 @@ export class AgentExecutor {
    * - 上限：視窗 85% 扣掉 tool 定義與輸出預留（tool 定義約 7K token，不在訊息估算內，卻確實佔用視窗）
    * 視窗太小而下限超過上限時，以上限為準並提醒使用者調高 numCtx。
    */
+  /** 本次任務實際送給模型的工具集。精簡模式只送核心工具，模型呼叫 search_tools 才解鎖其他工具。 */
+  private _runTools?: unknown[];
+  private _lastToolsSent?: unknown[];
+  private async _toolsForRequest(): Promise<unknown[]> {
+    const cfg = vscode.workspace.getConfiguration('amiAiClaw');
+    const mode = cfg.get<string>('agentToolMode', 'auto');
+    const ctx = this._modelContextLength;
+    const compact = mode === 'compact' || (mode === 'auto' && ctx > 0 && ctx <= 40000);
+    if (!compact) { this._lastToolsSent = undefined; return this._services.agentTools; }
+    if (!this._runTools) { const { COMPACT_TOOLS } = await import('../tools/ToolRegistry'); this._runTools = [...COMPACT_TOOLS]; }
+    this._lastToolsSent = this._runTools;
+    return this._runTools;
+  }
+
+  /** 主 Agent 的 search_tools：把找到的工具加入本次任務的工具集。 */
+  private async _searchToolsMain(args: Record<string, unknown>): Promise<string> {
+    const { searchExtraTools } = await import('../tools/ToolRegistry');
+    const query = String(args.query ?? '');
+    const found = searchExtraTools(query, Number(args.top_k ?? 5));
+    const active = (this._runTools ??= []) as Array<{ function?: { name?: string } }>;
+    const have = new Set(active.map(t => t.function?.name));
+    for (const t of found) { if (!have.has(t.function.name)) { active.push(t); } }
+    return found.length ? `找到 ${found.length} 個工具，已解鎖，下一步即可直接呼叫：${found.map(t => t.function.name).join(', ')}` : `找不到與「${query}」相關的工具`;
+  }
+
   private _computeCompactThreshold(messages: AgentExecutorChatMessage[]): number {
     const cfgThreshold = vscode.workspace.getConfiguration('amiAiClaw').get<number>('autoSummarizeThreshold', 8000);
     const ctx = this._modelContextLength;
     if (ctx <= 0) { return cfgThreshold > 0 ? cfgThreshold : 8000; }
-    const tools = this._services.agentTools ?? [];
+    const tools = this._lastToolsSent ?? this._services.agentTools ?? [];
     if (!this._toolTokensCache || this._toolTokensCache.n !== tools.length) {
       this._toolTokensCache = { n: tools.length, tokens: Math.ceil(this._services.estimateTokens(JSON.stringify(tools))) };
     }
@@ -2117,7 +2145,7 @@ export class AgentExecutor {
     if (floor > ceiling && !this._warnedSmallCtx) {
       this._warnedSmallCtx = true;
       this._callbacks.log(`[Context] 視窗 ${ctx} token 太小：system≈${sysTokens} + tools≈${this._toolTokensCache.tokens} 幾乎佔滿，對話空間不足`);
-      this._callbacks.postToWebview({ type: 'agentStepProgress', text: `⚠️ context 視窗僅 ${ctx} token，system prompt 與工具定義已佔用大半，會頻繁壓縮對話。建議把 amiAiClaw.numCtx 調到 32768 以上。` });
+      this._callbacks.postToWebview({ type: 'agentStepProgress', text: `⚠️ context 視窗僅 ${ctx} token，system prompt 與工具定義已佔用大半，會頻繁壓縮對話。目前的 amiAiClaw.numCtx 為 ${ctx}，建議調高（VRAM 允許時 65536），或把「工具載入模式」設為精簡。` });
     }
     return Math.max(2000, Math.min(Math.max(base, floor), ceiling));
   }

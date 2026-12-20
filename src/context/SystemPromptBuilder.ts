@@ -174,6 +174,7 @@ export const AGENT_TOOLS_OVERVIEW = `## 可用工具總覽
 - browser_screenshot(url[, path][, selector])：無頭瀏覽器截圖存為 PNG
 - browser_script(script[, description])：執行 Playwright Python 自動化腳本
 - real_browser(action[, url][, tab_id][, step])：操作使用者真實的 Edge/Chrome（需 OpenHoloTab 橋接，需先 status 確認連線）。流程：open → observe（文字讀不到時用 screenshot 看圖）→ act → observe；每次操作需使用者核准
+- （精簡工具模式）你可能只看得到常用工具；以上清單中看不到的工具，先呼叫 search_tools(query) 解鎖後再使用，例如 search_tools("browser")、search_tools("jenkins")。
 
 ### 🗃️ 資料庫
 - db_query(db_path, query[, params])：對 SQLite 執行 SQL（寫入需確認；用 ? 佔位符防注入）
