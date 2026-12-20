@@ -1194,7 +1194,11 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
           // Coordinator 的任務清單：host 一直在送 taskUpdate，但 webview 沒有 handler，使用者看不到任務進度
           else if (msg.type === 'taskUpdate' && Array.isArray(msg.tasks)) {
             renderAgentTodos(msg.tasks.map(function(t, i) {
-              return { id: i + 1, text: '[' + (t.status || '') + '] ' + (t.description || t.id || ''), done: t.status === 'completed' };
+              // completed/failed/blocked 都是終態（agent 已停手），只有這三者才算「完成」，否則永遠卡在 ⏳ 執行中
+              var terminal = t.status === 'completed' || t.status === 'failed' || t.status === 'blocked';
+              var icon = t.status === 'failed' ? '❌' : t.status === 'blocked' ? '⚠️' : undefined;
+              var label = t.status === 'failed' ? '失敗' : t.status === 'blocked' ? '已停止（需要你回應）' : undefined;
+              return { id: i + 1, text: '[' + (t.status || '') + '] ' + (t.description || t.id || ''), done: terminal, icon: icon, label: label };
             }));
           }
           // AutoPilot 拒絕工具時先前使用者完全看不到提示，只覺得 agent 莫名其妙停下
@@ -3082,11 +3086,11 @@ export function getHtmlForWebview(_webview: vscode.Webview): string {
             row.appendChild(spacer0);
           }
           var icon = document.createElement('span'); icon.className = 'agent-todo-icon';
-          icon.textContent = t.done ? '\u2705' : isRunning ? '\u23f3' : '\uD83D\uDCCB';
+          icon.textContent = t.icon ? t.icon : t.done ? '\u2705' : isRunning ? '\u23f3' : '\uD83D\uDCCB';
           var number = document.createElement('span'); number.className = 'todo-index'; number.textContent = String(t.id).padStart(2, '0');
           var text = document.createElement('span'); text.className = 'agent-todo-text';
           text.textContent = t.text + (hasChildren ? '  (' + children.filter(function(c){ return c.done; }).length + '/' + children.length + ')' : '');
-          var spacer = document.createElement('span'); spacer.className = 'team-todo-worker'; spacer.textContent = t.done ? '\u5b8c\u6210' : isRunning ? '\u57f7\u884c\u4e2d' : '\u7b49\u5f85\u4e2d';
+          var spacer = document.createElement('span'); spacer.className = 'team-todo-worker'; spacer.textContent = t.label ? t.label : t.done ? '\u5b8c\u6210' : isRunning ? '\u57f7\u884c\u4e2d' : '\u7b49\u5f85\u4e2d';
           row.appendChild(icon); row.appendChild(number); row.appendChild(text); row.appendChild(spacer);
           list2.appendChild(row);
           if (hasChildren && !_agentTodoCollapsed[t.id]) {

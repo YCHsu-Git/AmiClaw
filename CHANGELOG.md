@@ -1,5 +1,8 @@
 # 更新紀錄
 
+## 1.2.2
+- 修正：Coordinator 任務清單中 blocked/failed 的任務會永遠顯示⏳「執行中」，實際上 agent 已經停手在等你回應，看起來像卡死。
+
 ## 1.2.1
 - 修正：fetch_url / http_request 逾時只偵測 socket 閒置，伺服器緩慢回應時可能永遠卡住；改為硬性總時限。
 - 修正：網頁擷取類工具（fetch_url / http_request / browser_navigate / browser_screenshot / browser_script）執行過久時畫面上完全沒有進度提示，看起來像卡死。
