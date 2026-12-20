@@ -45,7 +45,7 @@ export function getOllamaThinkParam(model: string): { think?: boolean | string }
 
 /** 使用者設定的 num_ctx；0（或未設定且 < 2048）代表不覆寫、沿用伺服器預設 */
 export function getConfiguredNumCtx(): number {
-  const v = Number(vscode.workspace.getConfiguration('amiAiClaw').get<number>('numCtx', 32768));
+  const v = Number(vscode.workspace.getConfiguration('amiAiClaw').get<number>('numCtx', 131072));
   return Number.isFinite(v) && v >= 2048 ? Math.floor(v) : 0;
 }
 

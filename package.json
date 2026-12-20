@@ -324,9 +324,9 @@
           },
           "amiAiClaw.numCtx": {
             "type": "number",
-            "default": 32768,
+            "default": 131072,
             "minimum": 0,
-            "description": "每次呼叫 Ollama 時帶入的 num_ctx（context window，單位 token）。Ollama 預設只用伺服器端的小視窗並靜默截斷超長 prompt，會讓 Agent 忘記 system prompt 與先前對話。預設 32768（Agent 的 system prompt 約 5K + 工具定義約 7K token，低於 16K 幾乎沒有對話空間）；VRAM 不足時請調低（太大會使 Ollama 把部分層卸載到 CPU 而變慢），模型支援時可調得更高。設為 0 代表不覆寫、沿用 Ollama 伺服器預設（不建議）。壓縮門檻與 context 使用率皆以 min(模型上限, numCtx) 計算。僅影響 Ollama 模型；openai:: / copilot:: 模型不受影響。",
+            "description": "每次呼叫 Ollama 時帶入的 num_ctx（context window，單位 token）。Ollama 預設只用伺服器端的小視窗並靜默截斷超長 prompt，會讓 Agent 忘記 system prompt 與先前對話。預設 131072（Agent 的 system prompt 約 5K + 工具定義約 7K token，低於 16K 幾乎沒有對話空間）；VRAM 不足時請調低（太大會使 Ollama 把部分層卸載到 CPU 而變慢），模型支援時可調得更高。設為 0 代表不覆寫、沿用 Ollama 伺服器預設（不建議）。壓縮門檻與 context 使用率皆以 min(模型上限, numCtx) 計算。僅影響 Ollama 模型；openai:: / copilot:: 模型不受影響。",
             "order": 7
           },
           "amiAiClaw.agentToolMode": {
