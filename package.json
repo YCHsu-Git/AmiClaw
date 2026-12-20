@@ -331,8 +331,16 @@
           },
           "amiAiClaw.agentToolMode": {
             "type": "string",
-            "enum": ["auto", "compact", "full"],
-            "enumDescriptions": ["自動：context 視窗 40000 token 以下用精簡，否則完整", "精簡：只送核心工具（約 3.4K token），其他工具由模型呼叫 search_tools 解鎖", "完整：每次都送全部工具（約 13K token）"],
+            "enum": [
+              "auto",
+              "compact",
+              "full"
+            ],
+            "enumDescriptions": [
+              "自動：context 視窗 40000 token 以下用精簡，否則完整",
+              "精簡：只送核心工具（約 3.4K token），其他工具由模型呼叫 search_tools 解鎖",
+              "完整：每次都送全部工具（約 13K token）"
+            ],
             "default": "auto",
             "order": 7.5,
             "description": "Agent 每次呼叫模型時附上的工具定義範圍。完整模式約佔 13K token，在 32K 視窗下會擠壓對話空間並頻繁壓縮；精簡模式只送常用核心工具，其餘工具由模型以 search_tools 依需要解鎖。"
@@ -865,28 +873,6 @@
             "default": "",
             "description": "WhatsApp 觸發 Agent 時使用的模型。支援 Ollama（如 qwen2.5:14b）、GitHub Copilot（如 copilot::gpt-4o）、OpenAI 相容（如 openai::http://host:port||modelname）。空白表示使用目前 UI 選擇的模型（amiAiClaw.model）。",
             "order": 5
-          },
-          "amiAiClaw.waWhisperModel": {
-            "deprecationMessage": "語音轉文字功能尚未實作，此設定目前沒有作用。",
-            "type": "string",
-            "default": "whisper-1",
-            "description": "WhatsApp 語音訊息轉文字使用的 Whisper 模型名。須在 OpenAI 相容 /v1/audio/transcriptions 端點可用。",
-            "order": 6
-          },
-          "amiAiClaw.waWhisperBaseUrl": {
-            "deprecationMessage": "語音轉文字功能尚未實作，此設定目前沒有作用。",
-            "type": "string",
-            "default": "",
-            "description": "Whisper API baseUrl（含 scheme，如 http://localhost:11434 或 https://api.openai.com/v1）。白空 = 不启用語音轉文字。",
-            "order": 7
-          },
-          "amiAiClaw.waWhisperApiKey": {
-            "deprecationMessage": "語音轉文字功能尚未實作，此設定目前沒有作用。",
-            "type": "string",
-            "default": "",
-            "description": "Whisper API Bearer Token（本地 Ollama 留空即可）。",
-            "order": 8,
-            "tags": []
           }
         }
       },

@@ -22,12 +22,11 @@ interface Section { title: string; order?: number; properties: Record<string, Pr
 
 /** 預設顯示的常用設定（其餘歸為「進階」，由面板上的開關展開）與易讀名稱 */
 const BASIC: Record<string, string> = {
-  urls: 'Ollama 伺服器位址', model: '預設模型', numCtx: '上下文長度', thinkingLevel: '思考程度',
-  sendKey: '送出訊息按鍵', systemPrompt: '角色設定',
-  contextDepth: '專案分析深度', autoMemoryEnabled: '自動記憶',
-  agentAutoApproveWrite: '自動允許寫入檔案', autoPilotEnabled: 'AutoPilot 自動核准',
-  'browserBridge.enabled': '瀏覽器橋接（OpenHoloTab）',
-  'pairing.tailscaleOnly': '手機配對：僅限 Tailscale', 'pairing.port': '手機配對：連接埠',
+  urls: 'Ollama 伺服器位址', model: '預設模型', numCtx: '上下文長度', agentToolMode: 'Agent 工具載入模式',
+  thinkingLevel: '思考程度', systemPrompt: '角色設定', contextDepth: '專案分析深度', autoMemoryEnabled: '自動記憶',
+  agentAutoApproveWrite: '自動允許寫入檔案', autoPilotEnabled: 'AutoPilot 自動核准', sandboxUseDocker: 'Docker 沙盒',
+  'browserBridge.enabled': '瀏覽器橋接（OpenHoloTab）', 'pairing.agentEnabled': '允許手機控制 Agent',
+  'butler.enabled': 'Teams 智能管家',
 };
 
 let panel: vscode.WebviewPanel | undefined;
