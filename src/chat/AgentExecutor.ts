@@ -1880,6 +1880,7 @@ export class AgentExecutor {
   private static readonly STALL_MONITORED_TOOLS = new Set([
     'read_file', 'read_file_smart', 'read_files', 'read_workspace',
     'search_workspace', 'grep_file', 'search_regex',
+    'fetch_url', 'http_request', 'browser_navigate', 'browser_screenshot', 'browser_script',
   ]);
 
   /** L2: regex 去噪——ANSI、行尾空白、重复空行、大型 block comment */

@@ -41,17 +41,20 @@ export class NetworkProvider implements IToolProvider {
       if (!await ctx.requestPermission('run', `存取本機 / 內網位址: ${rawUrl}`, 'fetch_url')) return '使用者已拒絕存取本機 / 內網位址';
     }
     return new Promise<string>(resolve => {
+      let done = false;
+      const finish = (v: string) => { if (done) return; done = true; clearTimeout(deadline); resolve(v); };
       const protocol = rawUrl.startsWith('https') ? https : http;
       let buf = '';
       const req = protocol.get(rawUrl, { headers: { 'User-Agent': 'Mozilla/5.0 (AmiClaw-Agent)' } }, res => {
-        if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) { resolve(`重導到: ${res.headers.location} (請再呼叫 fetch_url)`); return; }
+        if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) { finish(`重導到: ${res.headers.location} (請再呼叫 fetch_url)`); return; }
         res.setEncoding('utf8');
         res.on('data', (d: string) => { buf += d; if (buf.length > 300000) res.destroy(); });
-        res.on('end', () => resolve(buf.replace(/<script[\s\S]*?<\/script>/gi,'').replace(/<style[\s\S]*?<\/style>/gi,'').replace(/<[^>]+>/g,' ').replace(/[ \t]{2,}/g,' ').replace(/\n{3,}/g,'\n\n').trim().slice(0, 12000)));
-        res.on('error', (e: Error) => resolve(`網路錯誤: ${e.message}`));
+        res.on('end', () => finish(buf.replace(/<script[\s\S]*?<\/script>/gi,'').replace(/<style[\s\S]*?<\/style>/gi,'').replace(/<[^>]+>/g,' ').replace(/[ \t]{2,}/g,' ').replace(/\n{3,}/g,'\n\n').trim().slice(0, 12000)));
+        res.on('error', (e: Error) => finish(`網路錯誤: ${e.message}`));
       });
-      req.on('error', (e: Error) => resolve(`網路錯誤: ${e.message}`));
-      req.setTimeout(15000, () => { req.destroy(); resolve('超時 (15s)'); });
+      req.on('error', (e: Error) => finish(`網路錯誤: ${e.message}`));
+      // 硬性總時限：避免伺服器以緩慢 trickle 持續有活動，讓 socket 閒置計時器永遠不觸發
+      const deadline = setTimeout(() => { req.destroy(); finish('超時 (15s)'); }, 15000);
     });
   }
 
@@ -85,15 +88,18 @@ export class NetworkProvider implements IToolProvider {
         path: parsedUrl.pathname + parsedUrl.search, method,
         headers: { 'User-Agent':'AmiClaw-Agent/1.0', 'Accept':'application/json, text/plain, */*', ...(bodyBuf?{'Content-Type':'application/json','Content-Length':bodyBuf.length}:{}), ...reqHeaders },
       };
+      let done = false;
+      const finish = (v: string) => { if (done) return; done = true; clearTimeout(deadline); resolve(v); };
       let buf = '';
       const req = protocol.request(options, res => {
         res.setEncoding('utf8');
         res.on('data', (d: string) => { buf += d; if (buf.length > 100000) res.destroy(); });
-        res.on('end', () => { const hdrs = Object.entries(res.headers).slice(0,8).map(([k,v])=>`${k}: ${v}`).join('\n'); resolve(`HTTP ${res.statusCode} ${res.statusMessage}\n${hdrs}\n\n${buf.trim().slice(0,8000)}`); });
-        res.on('error', (e: Error) => resolve(`回應錯誤: ${e.message}`));
+        res.on('end', () => { const hdrs = Object.entries(res.headers).slice(0,8).map(([k,v])=>`${k}: ${v}`).join('\n'); finish(`HTTP ${res.statusCode} ${res.statusMessage}\n${hdrs}\n\n${buf.trim().slice(0,8000)}`); });
+        res.on('error', (e: Error) => finish(`回應錯誤: ${e.message}`));
       });
-      req.on('error', (e: Error) => resolve(`網路錯誤: ${e.message}`));
-      req.setTimeout(reqTimeout, () => { req.destroy(); resolve(`超時 (${reqTimeout}ms)`); });
+      req.on('error', (e: Error) => finish(`網路錯誤: ${e.message}`));
+      // 硬性總時限：避免伺服器以緩慢 trickle 持續有活動，讓 socket 閒置計時器永遠不觸發
+      const deadline = setTimeout(() => { req.destroy(); finish(`超時 (${reqTimeout}ms)`); }, reqTimeout);
       if (bodyBuf) req.write(bodyBuf);
       req.end();
     });
