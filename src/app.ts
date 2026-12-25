@@ -38,6 +38,9 @@ export const APP_HTML = `<!DOCTYPE html>
   button.secondary { background:#374151; }
   #tabs { display:flex; gap:8px; padding:8px 12px; background:#111827; flex:none; }
   #tabs button { flex:1; height:36px; font-size:.9rem; }
+  #mrow { display:flex; gap:8px; align-items:center; padding:6px 12px; background:#111827; flex:none; font-size:.85rem; color:#9ca3af; }
+  #msel { flex:1; min-width:0; height:36px; border:0; border-radius:10px; padding:0 8px; background:#1f2937; color:#f3f4f6; font:inherit; font-size:.9rem; }
+  #mreload { height:36px; padding:0 12px; font-size:.85rem; }
   #agent { display:none; flex:1; flex-direction:column; min-height:0; }
   #astat { margin:10px 12px 0; padding:10px 12px; border-radius:12px; background:#1f2937; font-size:.9rem; line-height:1.6; flex:none; }
   #astat b { font-weight:600; } #astat .sub { color:#9ca3af; font-size:.8rem; word-break:break-word; }
@@ -60,6 +63,7 @@ export const APP_HTML = `<!DOCTYPE html>
 <div id="tools"><button id="refresh" class="secondary">重新檢查連線</button><button id="clear" class="secondary">清除對話</button><button id="logout" class="secondary">解除配對</button></div>
 <div id="notice"></div>
 <div id="tabs"><button id="tChat">對話</button><button id="tAgent" class="secondary">Agent</button></div>
+<div id="mrow"><span>模型</span><select id="msel"><option>讀取中…</option></select><button id="mreload" class="secondary">重整</button></div>
 <div id="agent">
   <div id="astat"><b id="aState">連線中…</b><div class="sub" id="aStep"></div><div class="sub" id="aHost"></div></div>
   <div id="aperm"><b>需要您核准</b><pre id="apermText"></pre><div class="row"><button class="deny" id="apDeny">拒絕</button><button class="allow" id="apAllow">允許一次</button></div></div>
@@ -117,7 +121,7 @@ export const APP_HTML = `<!DOCTYPE html>
     if (!token) { paired = false; show(false, '尚未配對', '請在電腦執行「產生手機配對連結」，再用手機開啟該連結。'); renderAll(); return; }
     try {
       var res = await fetch('/api/status', { headers: { Authorization: 'Bearer ' + token } });
-      if (res.ok) { paired = true; show(true, '已連線'); }
+      if (res.ok) { paired = true; show(true, '已連線'); if (!modelsLoaded) loadModels(); }
       else if (res.status === 401) { setToken(null); paired = false; show(false, '配對已失效', '請在電腦重新產生配對連結。'); }
       else show(false, '伺服器錯誤 (' + res.status + ')', '');
     } catch (e) { show(false, '無法連線', '請確認手機已連上 Tailscale。'); }
@@ -235,6 +239,28 @@ export const APP_HTML = `<!DOCTYPE html>
     if (res.ok) { inp.value = ''; feed('i', '已送出任務'); } else feed('x', j.error || ('失敗 (' + res.status + ')'));
     refreshAgent();
   }
+  var mselEl = document.getElementById('msel'), modelsLoaded = false;
+  async function loadModels() {
+    mselEl.disabled = true;
+    try {
+      var r = await aReq('/api/agent/models'); var j = await r.json();
+      if (!r.ok) throw new Error(j.error || r.status);
+      mselEl.textContent = '';
+      (j.models || []).forEach(function (m) { var o = document.createElement('option'); o.value = m.id; o.textContent = (m.provider ? '[' + m.provider + '] ' : '') + m.label; if (m.id === j.current) o.selected = true; mselEl.appendChild(o); });
+      if (!j.models || !j.models.length) { var o = document.createElement('option'); o.textContent = '沒有可用模型'; mselEl.appendChild(o); }
+      modelsLoaded = true;
+    } catch (e) { mselEl.textContent = ''; var o2 = document.createElement('option'); o2.textContent = '無法讀取模型'; mselEl.appendChild(o2); }
+    mselEl.disabled = false;
+  }
+  mselEl.onchange = async function () {
+    var id = mselEl.value; mselEl.disabled = true;
+    try {
+      var r = await aReq('/api/agent/model', { id: id }); var j = {}; try { j = await r.json(); } catch (e) {}
+      if (r.ok) { feed('i', '已切換模型：' + mselEl.options[mselEl.selectedIndex].textContent); } else { feed('x', j.error || ('切換失敗 (' + r.status + ')')); }
+    } catch (e) { feed('x', '切換失敗：無法連線'); }
+    await loadModels(); if (mode === 'agent') refreshAgent();
+  };
+  document.getElementById('mreload').onclick = loadModels;
   document.getElementById('tChat').onclick = function () { setMode('chat'); };
   document.getElementById('tAgent').onclick = function () { setMode('agent'); };
   document.getElementById('arun').onclick = runTask;

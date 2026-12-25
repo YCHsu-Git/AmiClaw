@@ -49,6 +49,14 @@ export class RemoteConsole {
         else if (!this.textTimer) { this.textTimer = setTimeout(() => this.flushText(), 800); }
         break;
       }
+      case 'modelList': {
+        if (Array.isArray(msg.models)) {
+          this.models = (msg.models as Array<Record<string, unknown>>).slice(0, 300)
+            .map(m => ({ id: clip(m.id, 300), label: clip(m.label, 120) || clip(m.id, 120), provider: clip(m.providerLabel, 30) }))
+            .filter(m => m.id);
+        }
+        break;
+      }
       case 'streamEnd': this.flushText(); break;
       case 'agentStep': { this.flushText(); const t = `${clip(msg.icon, 4)} ${clip(msg.title, 160)}`.trim(); this.state.lastTool = t; this.state.step = t; this.push({ kind: 'tool', text: t }); break; }
       case 'agentStepDone': { const t = clip(msg.result, 200); this.push({ kind: 'toolDone', text: t, ok: msg.isError !== true }); break; }
@@ -64,6 +72,9 @@ export class RemoteConsole {
       default: break;
     }
   }
+
+  /** 最近一次面板送出的模型清單（供手機切換模型）。 */
+  models: Array<{ id: string; label: string; provider: string }> = [];
 
   note(text: string): void { this.push({ kind: 'info', text: clip(text, 300) }); }
 

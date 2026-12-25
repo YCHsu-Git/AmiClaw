@@ -8,6 +8,9 @@ import androidx.core.content.FileProvider
 import java.io.File
 import java.security.MessageDigest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.content.pm.Signature
+import android.os.Build
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.net.Uri
@@ -393,6 +396,12 @@ class MainActivity : Activity() {
                 if (!digest.isNullOrEmpty() && digest.startsWith("sha256:") && digest.removePrefix("sha256:") != hex) {
                     out.delete(); throw RuntimeException("檔案雜湊值不符，已放棄安裝")
                 }
+                val mismatch = try { signatureMismatch(out) } catch (e: Exception) { false }
+                if (mismatch) {
+                    out.delete()
+                    runOnUiThread { showSignatureConflict(url) }
+                    return@Thread
+                }
                 val uri = FileProvider.getUriForFile(this, "$packageName.updates", out)
                 runOnUiThread {
                     startActivity(Intent(Intent.ACTION_VIEW).apply {
@@ -404,6 +413,39 @@ class MainActivity : Activity() {
                 runOnUiThread { AlertDialog.Builder(this).setMessage("更新失敗：" + (e.message ?: "未知錯誤")).setPositiveButton("確定", null).show() }
             }
         }.start()
+    }
+
+    // ───────── 簽章檢查：簽章不同時 Android 一定拒絕覆蓋安裝，先在這裡明確告知 ─────────
+    @Suppress("DEPRECATION")
+    private fun certHashes(info: android.content.pm.PackageInfo?): Set<String> {
+        if (info == null) return emptySet()
+        val sigs: Array<Signature>? =
+            if (Build.VERSION.SDK_INT >= 28) {
+                val si = info.signingInfo
+                if (si == null) null else if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory
+            } else info.signatures
+        return (sigs ?: emptyArray()).map { sg ->
+            MessageDigest.getInstance("SHA-256").digest(sg.toByteArray()).joinToString("") { b -> "%02x".format(b) }
+        }.toSet()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun signatureMismatch(apk: File): Boolean {
+        val flag = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+        val mine = certHashes(packageManager.getPackageInfo(packageName, flag))
+        val theirs = certHashes(packageManager.getPackageArchiveInfo(apk.path, flag))
+        if (mine.isEmpty() || theirs.isEmpty()) return false   // 判斷不出來就交給系統安裝程式
+        return mine.intersect(theirs).isEmpty()
+    }
+
+    private fun showSignatureConflict(apkUrl: String) {
+        AlertDialog.Builder(this)
+            .setTitle("無法直接更新")
+            .setMessage("新版與目前安裝的版本簽章不同（目前版本是用臨時金鑰建置的），Android 不允許覆蓋安裝。\n\n請依序：\n1. 按「下載新版」用瀏覽器下載 APK\n2. 按「解除安裝舊版」\n3. 開啟下載的 APK 安裝，並重新配對\n\n這是最後一次手動安裝，之後的更新會自動完成。")
+            .setPositiveButton("下載新版") { _, _ -> startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(apkUrl))) }
+            .setNeutralButton("解除安裝舊版") { _, _ -> startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName"))) }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     @Deprecated("Deprecated in Java")

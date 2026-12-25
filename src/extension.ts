@@ -113,6 +113,15 @@ export function activate(context: vscode.ExtensionContext) {
     },
     stop: () => { OllamaChatPanel.currentPanel?.remoteStop(); return { ok: true }; },
     permission: allow => OllamaChatPanel.currentPanel?.remotePermission(allow) ?? { ok: false, error: '面板未開啟。' },
+    models: async () => {
+      if (!OllamaChatPanel.currentPanel) { await OllamaChatPanel.createOrShow(context); await new Promise(r => setTimeout(r, 1500)); }
+      const p = OllamaChatPanel.currentPanel;
+      return p ? p.remoteModels() : { models: [], current: '' };
+    },
+    setModel: async id => {
+      const p = OllamaChatPanel.currentPanel;
+      return p ? p.remoteSetModel(id) : { ok: false, error: '面板未開啟。' };
+    },
   });
   // ── 瀏覽器橋接（OpenHoloTab）：預設關閉；啟用後只監聽 127.0.0.1 ──
   let bridge: BrowserBridge | undefined;

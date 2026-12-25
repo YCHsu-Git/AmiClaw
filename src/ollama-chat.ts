@@ -1569,6 +1569,21 @@ export class OllamaChatPanel {
     this._agentExecutor.cancelAgent();
     if (this._tools.resolvePendingPermission(false)) { this.postMessageToWebview({ type: 'permissionRequestCancel' }); }
   }
+  public async remoteModels(): Promise<{ models: Array<{ id: string; label: string; provider: string }>; current: string }> {
+    await this._queryEngine.fetchModelsFromServer();
+    const cfg = vscode.workspace.getConfiguration('amiAiClaw');
+    return { models: getRemoteConsole().models, current: this.normalizeConfiguredModelId(cfg.get<string>('model') ?? '') };
+  }
+  public async remoteSetModel(id: string): Promise<{ ok: boolean; error?: string }> {
+    if (this._agentExecutor.isAgentRunning()) { return { ok: false, error: 'Agent 執行中，請先停止再切換模型。' }; }
+    const known = getRemoteConsole().models;
+    if (!known.some(m => m.id === id)) { return { ok: false, error: '不在可用模型清單中，請重新整理。' }; }
+    await vscode.workspace.getConfiguration('amiAiClaw').update('model', id, vscode.ConfigurationTarget.Global);
+    OllamaChatPanel.log('remote setModel: ' + id);
+    this._panel.webview.postMessage({ type: 'providerInfo', providerInfo: this.buildProviderInfo(id) });
+    void this._queryEngine.fetchModelsFromServer().catch(() => { /* 重新整理面板清單，非關鍵 */ });
+    return { ok: true };
+  }
   public remotePermission(allow: boolean): { ok: boolean; error?: string } {
     if (!this._tools.hasPendingPermission()) { return { ok: false, error: '目前沒有待核准的操作。' }; }
     this._tools.resolvePendingPermission(allow);

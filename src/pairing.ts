@@ -49,6 +49,8 @@ export interface AgentApi {
   run(prompt: string): Promise<{ ok: boolean; error?: string }>;
   stop(): { ok: boolean };
   permission(allow: boolean): { ok: boolean; error?: string };
+  models(): Promise<{ models: Array<{ id: string; label: string; provider: string }>; current: string }>;
+  setModel(id: string): Promise<{ ok: boolean; error?: string }>;
 }
 
 export class PairingServer {
@@ -324,7 +326,12 @@ export class PairingServer {
       const api = this.agentApi;
       if (!api) { json(404, { error: 'not found' }); req.resume(); return; }
       if (!this.isAuthorized(this.bearer(req))) { this.recordFail(ip); json(401, { error: 'unauthorized' }); req.resume(); return; }
-      if (!api.enabled()) { json(403, { error: 'agent remote disabled' }); req.resume(); return; }
+      const isModelRoute = path === '/api/agent/models' || path === '/api/agent/model';
+      if (!isModelRoute && !api.enabled()) { json(403, { error: 'agent remote disabled' }); req.resume(); return; }
+      if (req.method === 'GET' && path === '/api/agent/models') {
+        api.models().then(r => json(200, { ok: true, ...r }), e => json(500, { error: e instanceof Error ? e.message : String(e) }));
+        return;
+      }
       if (req.method === 'GET' && path === '/api/events') {
         const since = Number(new URL(req.url ?? '', 'http://x').searchParams.get('since') ?? 0) || 0;
         res.writeHead(200, { ...secure, 'Content-Type': 'application/x-ndjson; charset=utf-8', 'X-Accel-Buffering': 'no' });
@@ -347,6 +354,11 @@ export class PairingServer {
               if (!prompt) { json(400, { error: 'empty prompt' }); return; }
               const r = await api.run(prompt); json(r.ok ? 200 : 409, r);
             } else if (path === '/api/agent/stop') { json(200, api.stop()); }
+            else if (path === '/api/agent/model') {
+              const id = typeof body.id === 'string' ? body.id.trim().slice(0, 300) : '';
+              if (!id) { json(400, { error: 'empty model id' }); return; }
+              const r = await api.setModel(id); json(r.ok ? 200 : 409, r);
+            }
             else if (path === '/api/agent/permission') { const r = api.permission(body.allow === true); json(r.ok ? 200 : 409, r); }
             else { json(404, { error: 'not found' }); }
           } catch (e) { json(500, { error: e instanceof Error ? e.message : String(e) }); }
